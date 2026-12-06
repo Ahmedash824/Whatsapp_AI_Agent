@@ -1,10 +1,55 @@
-import os
-from dotenv import load_dotenv
-load_dotenv()
-GEMINI_API_KEY = os.getenv('GEMINI_API_KEY', '')
-GEMINI_MODEL = os.getenv('GEMINI_MODEL', 'gemini-2.5-flash')
-META_VERIFY_TOKEN = os.getenv('META_VERIFY_TOKEN', '')
-META_ACCESS_TOKEN = os.getenv('META_ACCESS_TOKEN', '')
-META_PHONE_NUMBER_ID = os.getenv('META_PHONE_NUMBER_ID', '')
-META_APP_SECRET = os.getenv('META_APP_SECRET', '')
-META_GRAPH_API_VERSION = os.getenv('META_GRAPH_API_VERSION', 'v23.0')
+"""Application settings, loaded from the environment / .env and validated at startup."""
+from functools import lru_cache
+
+from pydantic import SecretStr, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
+
+    # Gemini
+    gemini_api_key: SecretStr
+    gemini_model: str = 'gemini-2.5-flash'
+    gemini_timeout_seconds: float = 60
+    gemini_max_retries: int = 3
+
+    # Meta WhatsApp Cloud API
+    meta_verify_token: SecretStr
+    meta_access_token: SecretStr
+    meta_phone_number_id: str
+    meta_app_secret: SecretStr
+    meta_graph_api_version: str = 'v23.0'
+
+    # Local /chat test endpoint: disabled (404) unless a key is set.
+    chat_api_key: SecretStr | None = None
+
+    # Conversation memory (in-memory until Phase 2)
+    history_max_turns: int = 10
+    session_ttl_seconds: int = 24 * 3600
+    max_sessions: int = 10_000
+    dedup_ttl_seconds: int = 24 * 3600
+
+    # Demo data: the customer id (WhatsApp number in international format without '+',
+    # or a /chat session_id) that owns the seeded demo orders.
+    demo_customer_id: str = 'test1'
+
+    log_level: str = 'INFO'
+
+    @field_validator('chat_api_key', mode='before')
+    @classmethod
+    def _blank_is_unset(cls, v):
+        return None if v is None or not str(v).strip() else v
+
+    @field_validator('gemini_api_key', 'meta_verify_token', 'meta_access_token', 'meta_phone_number_id',
+                     'meta_app_secret', mode='before')
+    @classmethod
+    def _required_not_placeholder(cls, v):
+        if v is None or not str(v).strip() or str(v).strip() in ('replace_me', 'choose_a_private_random_string'):
+            raise ValueError('must be set to a real value in .env')
+        return str(v).strip()
+
+
+@lru_cache
+def get_settings() -> Settings:
+    return Settings()

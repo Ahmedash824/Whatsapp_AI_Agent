@@ -1,12 +1,43 @@
-import httpx
-from app.config import META_ACCESS_TOKEN, META_PHONE_NUMBER_ID, META_GRAPH_API_VERSION
+"""Outbound WhatsApp Cloud API calls."""
+import logging
 
-async def send_text(to: str, body: str):
-    if not META_ACCESS_TOKEN or not META_PHONE_NUMBER_ID:
-        raise RuntimeError('Meta credentials are missing')
-    url = f'https://graph.facebook.com/{META_GRAPH_API_VERSION}/{META_PHONE_NUMBER_ID}/messages'
-    payload = {'messaging_product': 'whatsapp', 'to': to, 'type': 'text', 'text': {'body': body[:4096]}}
-    async with httpx.AsyncClient(timeout=30) as client:
-        response = await client.post(url, headers={'Authorization': f'Bearer {META_ACCESS_TOKEN}'}, json=payload)
-        response.raise_for_status()
-        return response.json()
+from app.config import get_settings
+from app.http_client import get_client
+from app.retry import request_with_retry
+
+logger = logging.getLogger(__name__)
+
+MAX_BODY = 4096
+
+
+class MetaSendError(RuntimeError):
+    pass
+
+
+def split_message(body: str, limit: int = MAX_BODY) -> list[str]:
+    """Split a long reply into WhatsApp-sized chunks, preferring paragraph/line/word breaks."""
+    chunks = []
+    body = body.strip()
+    while len(body) > limit:
+        cut = max(body.rfind(sep, 0, limit) for sep in ('\n\n', '\n', ' '))
+        if cut <= 0:
+            cut = limit
+        chunks.append(body[:cut].rstrip())
+        body = body[cut:].lstrip()
+    if body:
+        chunks.append(body)
+    return chunks
+
+
+async def send_text(to: str, body: str) -> None:
+    s = get_settings()
+    url = f'https://graph.facebook.com/{s.meta_graph_api_version}/{s.meta_phone_number_id}/messages'
+    headers = {'Authorization': f'Bearer {s.meta_access_token.get_secret_value()}'}
+    client = get_client()
+    for chunk in split_message(body):
+        payload = {'messaging_product': 'whatsapp', 'recipient_type': 'individual', 'to': to,
+                   'type': 'text', 'text': {'body': chunk}}
+        resp = await request_with_retry(lambda: client.post(url, headers=headers, json=payload),
+                                        attempts=3, what='WhatsApp send')
+        if resp.status_code >= 400:
+            raise MetaSendError(f'WhatsApp send failed: HTTP {resp.status_code}: {resp.text[:300]}')
