@@ -1,4 +1,9 @@
-"""Meta WhatsApp webhook: verification (GET) and inbound messages (POST)."""
+"""Meta WhatsApp webhook: verification (GET) and inbound messages (POST).
+
+POST only verifies the signature and stores each message in the inbound queue, then returns
+200 straight away; app.worker answers. The message id is the primary key, so Meta's
+redeliveries are dropped here. A 503 (database down) makes Meta retry later.
+"""
 import hashlib
 import hmac
 import json
@@ -6,27 +11,14 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import PlainTextResponse
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 
 from app.config import get_settings
-from app.services.agent_service import FALLBACK_REPLY, chat
-from app.services.meta_service import send_text
-from app.stores import MessageLedger
+from app.db import InboundMessage, db_session
+from app.worker import get_worker
 
 router = APIRouter()
 logger = logging.getLogger(__name__)
-
-UNSUPPORTED_REPLY = 'Sorry, I can only read text messages for now. Please type your question.'
-MEDIA_TYPES = {'audio', 'image', 'video', 'document', 'sticker', 'location', 'contacts', 'unsupported'}
-# 'reaction', 'system', 'button', 'interactive', 'order' etc. are ignored silently.
-
-_ledger: MessageLedger | None = None
-
-
-def get_ledger() -> MessageLedger:
-    global _ledger
-    if _ledger is None:
-        _ledger = MessageLedger(get_settings().dedup_ttl_seconds)
-    return _ledger
 
 
 @router.get('/webhook')
@@ -47,24 +39,6 @@ def _valid_signature(raw: bytes, signature: str) -> bool:
     return hmac.compare_digest(signature, expected)
 
 
-async def _reply_for(msg: dict) -> str | None:
-    """The reply for one inbound message, or None if it needs no reply."""
-    msg_type = msg.get('type')
-    if msg_type == 'text':
-        text = (msg.get('text') or {}).get('body', '').strip()
-        if not text:
-            return None
-        try:
-            return await chat(msg['from'], text)
-        except Exception:
-            # Gemini down / bad response: tell the customer instead of making Meta retry forever.
-            logger.exception('Agent failed for message %s', msg.get('id'))
-            return FALLBACK_REPLY
-    if msg_type in MEDIA_TYPES:
-        return UNSUPPORTED_REPLY
-    return None
-
-
 @router.post('/webhook')
 async def receive_webhook(request: Request):
     raw = await request.body()
@@ -75,31 +49,26 @@ async def receive_webhook(request: Request):
     except json.JSONDecodeError:
         raise HTTPException(status_code=400, detail='Invalid JSON')
 
-    ledger = get_ledger()
-    failed = False
-    for entry in payload.get('entry', []):
-        for change in entry.get('changes', []):
-            for msg in (change.get('value') or {}).get('messages', []):
-                message_id, sender = msg.get('id'), msg.get('from')
-                if not message_id or not sender:
-                    continue
-                # Claim before processing, so a Meta retry that arrives mid-flight is skipped.
-                should_process, stored_answer = ledger.claim(message_id)
-                if not should_process:
-                    continue
-                try:
-                    answer = stored_answer if stored_answer is not None else await _reply_for(msg)
-                    if answer is None:
-                        ledger.mark_done(message_id)
-                        continue
-                    ledger.mark_answered(message_id, answer)
-                    await send_text(sender, answer)
-                    ledger.mark_done(message_id)
-                except Exception:
-                    logger.exception('Failed to deliver reply for message %s', message_id)
-                    ledger.release(message_id)  # retry will re-send the stored answer
-                    failed = True
-    if failed:
-        # Non-2xx makes Meta retry; already-handled messages in the batch are skipped then.
-        raise HTTPException(status_code=503, detail='Processing failed')
+    queued = 0
+    try:
+        async with db_session() as db:
+            for entry in payload.get('entry', []):
+                for change in entry.get('changes', []):
+                    for msg in (change.get('value') or {}).get('messages', []):
+                        message_id, sender = msg.get('id'), msg.get('from')
+                        if not message_id or not sender:
+                            continue
+                        if await db.get(InboundMessage, message_id) is not None:
+                            continue  # Meta redelivery
+                        db.add(InboundMessage(message_id=message_id, customer_id=sender, payload=msg))
+                        try:
+                            await db.commit()
+                            queued += 1
+                        except IntegrityError:
+                            await db.rollback()  # concurrent redelivery won the race
+    except SQLAlchemyError:
+        logger.exception('Could not queue webhook messages')
+        raise HTTPException(status_code=503, detail='Temporarily unavailable')
+    if queued:
+        get_worker().notify()
     return {'status': 'ok'}

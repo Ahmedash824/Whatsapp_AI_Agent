@@ -2,11 +2,13 @@
 import inspect
 import json
 import logging
+from datetime import timedelta
 
 from app.config import get_settings
+from app.db import Conversation, db_session, utcnow
 from app.http_client import get_client
+from app.locks import KeyedLocks
 from app.retry import request_with_retry
-from app.stores import SessionStore
 from app.tools.orders import DECLARATIONS, FUNCTIONS, ToolContext
 
 logger = logging.getLogger(__name__)
@@ -27,15 +29,8 @@ class AgentError(RuntimeError):
     """The model could not produce an answer (API failure, bad response, tool loop)."""
 
 
-_sessions: SessionStore | None = None
-
-
-def get_sessions() -> SessionStore:
-    global _sessions
-    if _sessions is None:
-        s = get_settings()
-        _sessions = SessionStore(s.session_ttl_seconds, s.max_sessions)
-    return _sessions
+# One conversation at a time per customer (single-process deployment; see README).
+customer_locks = KeyedLocks()
 
 
 async def _generate(contents: list[dict]) -> list[dict]:
@@ -63,7 +58,7 @@ async def _generate(contents: list[dict]) -> list[dict]:
     return parts
 
 
-def _run_tool(ctx: ToolContext, call: dict) -> dict:
+async def _run_tool(ctx: ToolContext, call: dict) -> dict:
     name = call.get('name', '')
     fn = FUNCTIONS.get(name)
     if fn is None:
@@ -71,19 +66,23 @@ def _run_tool(ctx: ToolContext, call: dict) -> dict:
     allowed = set(inspect.signature(fn).parameters) - {'ctx'}
     args = {k: v for k, v in (call.get('args') or {}).items() if k in allowed}
     try:
-        return fn(ctx, **args)
+        return await fn(ctx, **args)
     except (TypeError, ValueError) as exc:
         return {'error': str(exc)}
 
 
-async def chat(session_id: str, message: str) -> str:
+async def chat(customer_id: str, message: str) -> str:
     """Answer one customer message. Raises AgentError if the model can't answer."""
     s = get_settings()
-    session = get_sessions().get(session_id)
-    async with session.lock:
-        ctx = ToolContext(customer_id=session_id, turn=session.turn_count + 1)
+    async with customer_locks.hold(customer_id), db_session() as db:
+        conv = await db.get(Conversation, customer_id)
+        if conv is None:
+            conv = Conversation(customer_id=customer_id, turns=[], turn_count=0)
+        elif utcnow() - conv.updated_at > timedelta(seconds=s.session_ttl_seconds):
+            conv.turns = []  # stale conversation: start fresh (turn_count keeps counting)
+        ctx = ToolContext(customer_id=customer_id, turn=conv.turn_count + 1, db=db)
+        prior = [content for turn in conv.turns for content in turn]
         turn: list[dict] = [{'role': 'user', 'parts': [{'text': message}]}]
-        prior = session.history()
         for _ in range(MAX_TOOL_ROUNDS):
             parts = await _generate(prior + turn)
             turn.append({'role': 'model', 'parts': parts})
@@ -92,13 +91,17 @@ async def chat(session_id: str, message: str) -> str:
                 answer = '\n'.join(p['text'] for p in parts if 'text' in p and not p.get('thought')).strip()
                 if not answer:
                     raise AgentError('Gemini returned an empty answer')
-                # Only completed turns are saved, so a failure leaves memory untouched.
-                session.turns = (session.turns + [turn])[-s.history_max_turns:]
-                session.turn_count = ctx.turn
+                # Only completed turns are saved, trimmed by whole turns so every
+                # functionCall stays paired with its functionResponse.
+                conv.turns = (list(conv.turns) + [turn])[-s.history_max_turns:]
+                conv.turn_count = ctx.turn
+                conv.updated_at = utcnow()
+                db.add(conv)
+                await db.commit()
                 return answer
             responses = []
             for call in calls:
-                result = _run_tool(ctx, call)
+                result = await _run_tool(ctx, call)
                 logger.info('tool %s(%s) -> %s', call.get('name'), call.get('args'), result)
                 responses.append({'functionResponse': {'name': call.get('name', ''), 'response': {'result': result}}})
             turn.append({'role': 'user', 'parts': responses})

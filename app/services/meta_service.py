@@ -41,3 +41,18 @@ async def send_text(to: str, body: str) -> None:
                                         attempts=3, what='WhatsApp send')
         if resp.status_code >= 400:
             raise MetaSendError(f'WhatsApp send failed: HTTP {resp.status_code}: {resp.text[:300]}')
+
+
+async def mark_read_with_typing(message_id: str) -> None:
+    """Blue ticks + 'typing…' indicator (shown until we reply or ~25s). Best effort only."""
+    s = get_settings()
+    url = f'https://graph.facebook.com/{s.meta_graph_api_version}/{s.meta_phone_number_id}/messages'
+    headers = {'Authorization': f'Bearer {s.meta_access_token.get_secret_value()}'}
+    payload = {'messaging_product': 'whatsapp', 'status': 'read', 'message_id': message_id,
+               'typing_indicator': {'type': 'text'}}
+    try:
+        resp = await get_client().post(url, headers=headers, json=payload, timeout=10)
+        if resp.status_code >= 400:
+            logger.warning('mark-as-read failed: HTTP %d: %s', resp.status_code, resp.text[:200])
+    except Exception as exc:  # never block the reply on this
+        logger.warning('mark-as-read failed: %s', type(exc).__name__)

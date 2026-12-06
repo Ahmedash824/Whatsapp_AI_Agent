@@ -21,22 +21,31 @@ class Settings(BaseSettings):
     meta_app_secret: SecretStr
     meta_graph_api_version: str = 'v23.0'
 
-    # Local /chat test endpoint: disabled (404) unless a key is set.
+    # Storage: SQLite file by default; Postgres: postgresql+asyncpg://user:pass@host/db
+    database_url: str = 'sqlite+aiosqlite:///./data/app.db'
+
+    # Local /chat test endpoint and /admin API: disabled (404) unless a key is set.
     chat_api_key: SecretStr | None = None
+    admin_api_key: SecretStr | None = None
 
-    # Conversation memory (in-memory until Phase 2)
+    # Conversation memory
     history_max_turns: int = 10
-    session_ttl_seconds: int = 24 * 3600
-    max_sessions: int = 10_000
-    dedup_ttl_seconds: int = 24 * 3600
+    session_ttl_seconds: int = 24 * 3600  # idle conversations start fresh after this
 
-    # Demo data: the customer id (WhatsApp number in international format without '+',
-    # or a /chat session_id) that owns the seeded demo orders.
+    # Background worker
+    worker_concurrency: int = 4
+    max_send_attempts: int = 5
+    rate_limit_per_hour: int = 30  # per customer; 0 disables
+    message_retention_days: int = 30
+
+    # Demo data: seed orders 152/153/154 for this customer id (WhatsApp number without '+',
+    # or a /chat session_id). Leave SEED_DEMO_ORDERS off in production.
+    seed_demo_orders: bool = False
     demo_customer_id: str = 'test1'
 
     log_level: str = 'INFO'
 
-    @field_validator('chat_api_key', mode='before')
+    @field_validator('chat_api_key', 'admin_api_key', mode='before')
     @classmethod
     def _blank_is_unset(cls, v):
         return None if v is None or not str(v).strip() else v

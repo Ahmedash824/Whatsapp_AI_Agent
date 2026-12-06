@@ -3,13 +3,20 @@ import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Header, HTTPException
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
+from sqlalchemy import text
 
 from app.config import get_settings
+from app.db import close_db, db_session, init_db
 from app.http_client import close_client
+from app.routes.admin import router as admin_router
 from app.routes.webhook import router as webhook_router
 from app.services.agent_service import AgentError, chat
 from app.tools.orders import seed_demo_orders
+from app.worker import get_worker, reset_worker
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -18,15 +25,28 @@ async def lifespan(_: FastAPI):
     logging.basicConfig(level=settings.log_level.upper(),
                         format='%(asctime)s %(levelname)s %(name)s: %(message)s')
     logging.getLogger('httpx').setLevel(logging.WARNING)  # don't log every request URL
-    seed_demo_orders(settings.demo_customer_id)
-    if settings.chat_api_key is None:
-        logging.getLogger(__name__).info('CHAT_API_KEY not set: /chat test endpoint is disabled')
-    yield
-    await close_client()
+    await init_db(settings.database_url)
+    if settings.seed_demo_orders:
+        async with db_session() as db:
+            await seed_demo_orders(db, settings.demo_customer_id)
+        logger.info('Demo orders 152/153/154 seeded for %s', settings.demo_customer_id)
+    for name, key in (('/chat', settings.chat_api_key), ('/admin', settings.admin_api_key)):
+        if key is None:
+            logger.info('%s is disabled (no key configured)', name)
+    worker = get_worker()
+    await worker.start()
+    try:
+        yield
+    finally:
+        await worker.stop()
+        reset_worker()
+        await close_client()
+        await close_db()
 
 
 app = FastAPI(title='WhatsApp Gemini AI Agent', lifespan=lifespan)
 app.include_router(webhook_router)
+app.include_router(admin_router)
 
 
 class ChatRequest(BaseModel):
@@ -36,6 +56,12 @@ class ChatRequest(BaseModel):
 
 @app.get('/')
 async def health():
+    try:
+        async with db_session() as db:
+            await db.execute(text('SELECT 1'))
+    except Exception:
+        logger.exception('Health check: database unavailable')
+        return JSONResponse({'status': 'degraded', 'database': 'unavailable'}, status_code=503)
     return {'status': 'running'}
 
 
