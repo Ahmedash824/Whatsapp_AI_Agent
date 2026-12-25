@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Shop admin</title>
+<link rel="stylesheet" href="/dashboard/app.css">
+<script src="/dashboard/app.js" defer></script>
+</head>
+<body>
+<form id="login" class="login" hidden>
+  <h1>Shop admin</h1>
+  <label for="password">Password</label>
+  <input id="password" type="password" autocomplete="current-password" required>
+  <p class="error" id="login-error" role="alert"></p>
+  <button class="primary">Sign in</button>
+</form>
+
+<div id="app" hidden>
+  <header>
+    <h1>Shop admin</h1>
+    <nav aria-label="Sections">
+      <button data-tab="orders">Orders</button>
+      <button data-tab="products">Inventory</button>
+    </nav>
+    <button id="logout" class="quiet">Sign out</button>
+  </header>
+  <main>
+    <section class="tiles" id="tiles" aria-label="Overview"></section>
+
+    <section id="orders">
+      <div class="bar">
+        <div class="filters" id="filters" role="group" aria-label="Filter orders by status"></div>
+        <input id="search" type="search" placeholder="Search order, name or phone" aria-label="Search orders">
+      </div>
+      <div id="order-list"></div>
+      <button id="more" hidden>Show older orders</button>
+    </section>
+
+    <section id="products" hidden>
+      <div class="bar">
+        <h2>Products</h2>
+        <button class="primary" id="add">Add product</button>
+      </div>
+      <div id="product-list"></div>
+    </section>
+  </main>
+</div>
+
+<dialog id="product-dialog" aria-labelledby="product-title">
+  <form id="product-form">
+    <h2 id="product-title"></h2>
+    <label>Name <input name="name" required maxlength="200" dir="auto"></label>
+    <label>Description <textarea name="description" rows="3" maxlength="1000" dir="auto"></textarea></label>
+    <div class="pair">
+      <label><span>Price (<span id="currency"></span>)</span>
+        <input name="price" type="number" min="0" max="10000000" step="0.01" required></label>
+      <label>In stock <input name="stock" type="number" min="0" max="1000000" step="1" required></label>
+    </div>
+    <label class="check"><input name="active" type="checkbox"> Show to customers in the bot</label>
+    <p class="error" role="alert"></p>
+    <div class="actions"><button type="button" class="close">Close</button><button class="primary">Save product</button></div>
+  </form>
+</dialog>
+
+<dialog id="cancel-dialog" aria-labelledby="cancel-title">
+  <form method="dialog">
+    <h2 id="cancel-title"></h2>
+    <p>The items go back into stock. This can't be undone, and the customer is not notified automatically.</p>
+    <div class="actions"><button value="">Keep order</button><button value="yes" class="danger">Cancel order</button></div>
+  </form>
+</dialog>
+<div id="toast" role="status"></div>
+</body>
+</html>

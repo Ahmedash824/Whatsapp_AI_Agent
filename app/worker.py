@@ -12,11 +12,11 @@ from datetime import timedelta
 from sqlalchemy import delete, func, select, update
 
 from app.config import get_settings
-from app.db import InboundMessage, Order, OwnerAlert, PendingOrder, PhoneLink, db_session, utcnow
+from app.db import InboundMessage, OwnerAlert, PendingOrder, PhoneLink, db_session, utcnow
 from app.services.agent_service import FALLBACK_REPLY, chat
 from app.phone import normalize_phone
 from app.services.telegram_service import REMOVE_KEYBOARD, SHARE_PHONE_KEYBOARD, send_text, send_typing
-from app.tools.orders import normalize_order_id, restock
+from app.tools.orders import OWNER_STATUSES, change_status, normalize_order_id
 
 logger = logging.getLogger(__name__)
 
@@ -27,7 +27,6 @@ LINKED_REPLY = 'Thank you, your phone number is verified. How can I help?'
 NOT_YOUR_CONTACT_REPLY = 'That is not your own phone number. ' + SHARE_PHONE_HINT
 MEDIA_KINDS = ('voice', 'audio', 'photo', 'video', 'video_note', 'animation', 'document', 'sticker', 'location', 'poll')
 POLL_SECONDS = 2.0
-OWNER_STATUSES = ('processing', 'shipped', 'delivered', 'cancelled')
 CLEANUP_EVERY = timedelta(hours=1)
 
 
@@ -60,17 +59,8 @@ async def set_status(args: list[str]) -> str:
     if len(args) != 2 or args[1].lower() not in OWNER_STATUSES:
         return f'Usage: /status T1001 shipped\nStatuses: {", ".join(OWNER_STATUSES)}'
     order_id, status = normalize_order_id(args[0]), args[1].lower()
-    async with db_session() as db:
-        # One statement, so a customer cancelling at this moment is never overwritten.
-        result = await db.execute(update(Order).where(Order.order_id == order_id, Order.status != 'cancelled')
-                                  .values(status=status, updated_at=utcnow()))
-        if result.rowcount == 0:
-            exists = await db.get(Order, order_id) is not None
-            return f'Order {order_id} is already cancelled.' if exists else f'Order {order_id} not found.'
-        if status == 'cancelled':
-            await restock(db, order_id)
-        await db.commit()
-    return f'Order {order_id} is now {status}.'
+    return {'ok': f'Order {order_id} is now {status}.', 'cancelled': f'Order {order_id} is already cancelled.',
+            'missing': f'Order {order_id} not found.'}[await change_status(order_id, status)]
 
 
 async def reply_for(telegram_id: str, msg: dict) -> str | None:

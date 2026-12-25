@@ -12,6 +12,7 @@ from app.db import close_db, db_session, init_db
 from app.http_client import close_client
 from app.poller import TelegramPoller
 from app.routes.admin import router as admin_router
+from app.routes.dashboard import router as dashboard_router
 from app.services.agent_service import AgentError, chat
 from app.tools.orders import seed_demo_orders
 from app.tools.shop import seed_demo_products
@@ -36,7 +37,8 @@ async def lifespan(_: FastAPI):
             await seed_demo_products(db)
     if not settings.owner_telegram_id:
         logger.warning('OWNER_TELEGRAM_ID is not set: nobody is alerted about new orders')
-    for name, key in (('/chat', settings.chat_api_key), ('/admin', settings.admin_api_key)):
+    for name, key in (('/chat', settings.chat_api_key), ('/admin', settings.admin_api_key),
+                      ('/dashboard', settings.dashboard_password)):
         if key is None:
             logger.info('%s is disabled (no key configured)', name)
     worker = get_worker()
@@ -55,6 +57,7 @@ async def lifespan(_: FastAPI):
 
 app = FastAPI(title='Telegram Gemini AI Agent', lifespan=lifespan)
 app.include_router(admin_router)
+app.include_router(dashboard_router)
 
 
 class ChatRequest(BaseModel):

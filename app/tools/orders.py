@@ -12,12 +12,13 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.alerts import queue_owner_alert
-from app.db import BotOrder, Cancellation, Order, PendingCancellation, Product, utcnow
+from app.db import BotOrder, Cancellation, Order, PendingCancellation, Product, db_session, utcnow
 
 CANCEL_CONFIRM_WINDOW = timedelta(minutes=10)
 NOT_FOUND = {'error': 'Order not found for this customer'}
 NOT_LINKED = {'error': "The customer's phone number is not verified yet, so their orders cannot be accessed or placed. Ask them to "
                        'tap the "Share my phone number" button below. A typed phone number is not accepted.'}
+OWNER_STATUSES = ('processing', 'shipped', 'delivered', 'cancelled')
 NOT_CANCELLABLE = ('shipped', 'delivered', 'cancelled')
 
 
@@ -46,6 +47,20 @@ async def restock(db: AsyncSession, order_id: str) -> None:
         bot_order = await db.get(BotOrder, bot_order_id)
         await db.execute(update(Product).where(Product.product_id == bot_order.product_id)
                          .values(stock=Product.stock + bot_order.quantity))
+
+
+async def change_status(order_id: str, status: str) -> str:
+    """The owner changes an order's status. Returns 'ok', 'cancelled' (already final) or 'missing'."""
+    async with db_session() as db:
+        # One statement, so a customer cancelling at this moment is never overwritten.
+        result = await db.execute(update(Order).where(Order.order_id == order_id, Order.status != 'cancelled')
+                                  .values(status=status, updated_at=utcnow()))
+        if result.rowcount == 0:
+            return 'missing' if await db.get(Order, order_id) is None else 'cancelled'
+        if status == 'cancelled':
+            await restock(db, order_id)
+        await db.commit()
+    return 'ok'
 
 
 async def _owned(ctx: ToolContext, order_id: str) -> Order | None:

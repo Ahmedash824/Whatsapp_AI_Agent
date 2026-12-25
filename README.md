@@ -58,10 +58,21 @@ docker compose up -d --build
 - Run **one instance only**: Telegram allows one poller per bot, and the worker runs inside the web process.
 - Telegram keeps unread messages for up to 24 hours, so longer downtime loses messages.
 
+## Shop admin page
+
+Set `DASHBOARD_PASSWORD` (10+ characters) in `.env`, restart, and open `http://127.0.0.1:8000/dashboard` (use your `APP_PORT`).
+
+- **Orders:** search, filter and change status. Cancelling returns the items to stock. Customers are not notified automatically.
+- **Inventory:** add and edit products, prices and stock, or hide a product from customers.
+- **Overview:** orders waiting to ship, today's orders and sales (cancelled orders excluded), and low stock.
+
+The page is only reachable from this machine. Put HTTPS in front of it before opening it to other devices.
+Changing the password signs everyone out.
+
 ## Products and ordering
 
 Set `CURRENCY` and `OWNER_TELEGRAM_ID` in `.env` (send `/myid` to the bot to get your ID), then load your products. The easiest way
-is the form at `http://127.0.0.1:8000/docs` under `POST /admin/products`, with your `ADMIN_API_KEY` as `x-admin-key`:
+is the shop admin page. To load many at once, use the form at `http://127.0.0.1:8000/docs` under `POST /admin/products`, with your `ADMIN_API_KEY` as `x-admin-key`:
 
 ```json
 [{"product_id": "CASE-IP15-BLACK", "name": "iPhone 15 case, black", "description": "Silicone", "price": "150.00", "stock": 20}]

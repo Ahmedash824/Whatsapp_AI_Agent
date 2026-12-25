@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     # Local /chat test endpoint and /admin API: disabled (404) unless a key is set.
     chat_api_key: SecretStr | None = None
     admin_api_key: SecretStr | None = None
+    # Password for the shop admin page at /dashboard: disabled (404) unless set.
+    dashboard_password: SecretStr | None = None
 
     # Conversation memory
     history_max_turns: int = 10
@@ -48,10 +50,17 @@ class Settings(BaseSettings):
 
     log_level: str = 'INFO'
 
-    @field_validator('chat_api_key', 'admin_api_key', 'owner_telegram_id', mode='before')
+    @field_validator('chat_api_key', 'admin_api_key', 'dashboard_password', 'owner_telegram_id', mode='before')
     @classmethod
     def _blank_is_unset(cls, v):
         return None if v is None or not str(v).strip() else str(v).strip()
+
+    @field_validator('dashboard_password')
+    @classmethod
+    def _long_password(cls, v):
+        if v is not None and len(v.get_secret_value()) < 10:
+            raise ValueError('must be at least 10 characters')
+        return v
 
     @field_validator('gemini_api_key', 'telegram_bot_token', mode='before')
     @classmethod
