@@ -1,74 +1,107 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="ar-EG" dir="rtl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
-<title>Shop admin</title>
+<title>إدارة المحل</title>
+<link rel="preload" href="/dashboard/font.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/dashboard/app.css">
+<script src="/dashboard/icons.js" defer></script>
 <script src="/dashboard/app.js" defer></script>
 </head>
 <body>
 <form id="login" class="login" hidden>
-  <h1>Shop admin</h1>
-  <label for="password">Password</label>
-  <input id="password" type="password" autocomplete="current-password" required>
+  <h1>إدارة المحل</h1>
+  <label for="password">كلمة السر</label>
+  <input id="password" type="password" autocomplete="current-password" required dir="ltr">
   <p class="error" id="login-error" role="alert"></p>
-  <button class="primary">Sign in</button>
+  <button class="primary">دخول</button>
 </form>
 
 <div id="app" hidden>
-  <header>
-    <h1>Shop admin</h1>
-    <nav aria-label="Sections">
-      <button data-tab="orders">Orders</button>
-      <button data-tab="products">Inventory</button>
+  <header class="top">
+    <strong id="shop-name"></strong>
+    <nav aria-label="الصفحات">
+      <a href="#orders">الطلبات <b class="badge" id="orders-badge" hidden></b></a>
+      <a href="#stock">المخزن</a>
+      <a href="#places">أماكن البضاعة</a>
+      <a href="#shortages">النواقص <b class="badge" id="shortages-badge" hidden></b></a>
     </nav>
-    <button id="logout" class="quiet">Sign out</button>
+    <a class="plain" href="#worker">موبايل عامل المخزن</a>
+    <button class="plain" id="logout">خروج</button>
   </header>
-  <main>
-    <section class="tiles" id="tiles" aria-label="Overview"></section>
 
-    <section id="orders">
-      <div class="bar">
-        <div class="filters" id="filters" role="group" aria-label="Filter orders by status"></div>
-        <input id="search" type="search" placeholder="Search order, name or phone" aria-label="Search orders">
+  <main>
+    <section id="orders" hidden>
+      <div class="heading"><h1 id="orders-title"></h1><p id="money"></p></div>
+      <div class="tools">
+        <div class="chips" id="filters" role="group" aria-label="حالة الطلب"></div>
+        <input id="search" type="search" placeholder="رقم الطلب، الاسم أو الموبايل" aria-label="دوّر على طلب">
       </div>
-      <div id="order-list"></div>
-      <button id="more" hidden>Show older orders</button>
+      <div class="split">
+        <div class="list"><ul id="order-list"></ul><button class="outline" id="more" hidden>طلبات أقدم</button></div>
+        <article class="panel" id="order" aria-live="polite" hidden></article>
+      </div>
     </section>
 
-    <section id="products" hidden>
-      <div class="bar">
-        <h2>Products</h2>
-        <button class="primary" id="add">Add product</button>
+    <section id="stock" hidden>
+      <div class="split stock">
+        <div class="list">
+          <div class="heading"><h1>المخزن</h1><button class="outline" id="add">منتج جديد</button></div>
+          <ul id="families"></ul>
+        </div>
+        <article class="panel" id="family" hidden></article>
       </div>
-      <div id="product-list"></div>
+    </section>
+
+    <section id="places" hidden>
+      <div class="heading"><h1 id="places-title"></h1><a class="button outline" id="all-places" href="#places" hidden>ورّيني كل الأماكن</a></div>
+      <div id="shelves"></div>
+      <div id="unplaced"></div>
+    </section>
+
+    <section id="shortages" hidden>
+      <div class="heading"><h1 id="shortages-title"></h1><p>الكميات مقترحة عشان توصل لضعف حد الطلب.</p></div>
+      <ul class="shortages" id="shortage-list"></ul>
+      <footer id="supply" hidden>
+        <div><span>تكلفة الطلبية</span><strong id="supply-cost"></strong><small id="supply-note"></small></div>
+        <button class="outline" id="copy">انسخ الطلبية</button>
+        <a class="button primary" id="send" target="_blank" rel="noopener noreferrer">ابعت الطلبية للمورّد</a>
+      </footer>
     </section>
   </main>
+
+  <section id="worker" class="worker" hidden></section>
 </div>
 
 <dialog id="product-dialog" aria-labelledby="product-title">
   <form id="product-form">
     <h2 id="product-title"></h2>
-    <label>Name <input name="name" required maxlength="200" dir="auto"></label>
-    <label>Description <textarea name="description" rows="3" maxlength="1000" dir="auto"></textarea></label>
+    <label>نوع المنتج <input name="family" required maxlength="100" placeholder="جراب سيليكون" list="family-names"></label>
+    <datalist id="family-names"></datalist>
     <div class="pair">
-      <label><span>Price (<span id="currency"></span>)</span>
-        <input name="price" type="number" min="0" max="10000000" step="0.01" required></label>
-      <label>In stock <input name="stock" type="number" min="0" max="1000000" step="1" required></label>
+      <label>الموديل <input name="model" maxlength="55" placeholder="آيفون ١٥"></label>
+      <label>اللون أو النوع <input name="color" maxlength="40" placeholder="وردي"></label>
     </div>
-    <label class="check"><input name="active" type="checkbox"> Show to customers in the bot</label>
+    <label>الوصف اللي بيشوفه العميل <textarea name="description" rows="2" maxlength="1000"></textarea></label>
+    <div class="pair">
+      <label>سعر البيع <input name="price" type="number" min="0" max="10000000" step="0.01" required></label>
+      <label>سعر التكلفة (اختياري) <input name="cost" type="number" min="0" max="10000000" step="0.01"></label>
+      <label>الموجود <input name="stock" type="number" min="0" max="1000000" step="1" required></label>
+      <label>حد الطلب <input name="reorder_level" type="number" min="0" max="100000" step="1" required></label>
+      <label>مكانه في المخزن <input name="location" maxlength="20" placeholder="أ١"></label>
+    </div>
+    <label class="check"><input name="active" type="checkbox"> يظهر للعملاء في البوت</label>
     <p class="error" role="alert"></p>
-    <div class="actions"><button type="button" class="close">Close</button><button class="primary">Save product</button></div>
+    <div class="actions"><button type="button" class="outline close">إغلاق</button><button class="primary">حفظ</button></div>
   </form>
 </dialog>
 
-<dialog id="cancel-dialog" aria-labelledby="cancel-title">
+<dialog id="confirm-dialog" aria-labelledby="confirm-title">
   <form method="dialog">
-    <h2 id="cancel-title"></h2>
-    <p>The items go back into stock. This can't be undone, and the customer is not notified automatically.</p>
-    <div class="actions"><button value="">Keep order</button><button value="yes" class="danger">Cancel order</button></div>
+    <h2 id="confirm-title"></h2>
+    <p id="confirm-text"></p>
+    <div class="actions"><button value="" class="outline">لأ، سيبه</button><button value="yes" class="danger" id="confirm-yes"></button></div>
   </form>
 </dialog>
 <div id="toast" role="status"></div>

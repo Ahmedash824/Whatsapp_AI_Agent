@@ -62,9 +62,13 @@ docker compose up -d --build
 
 Set `DASHBOARD_PASSWORD` (10+ characters) in `.env`, restart, and open `http://127.0.0.1:8000/dashboard` (use your `APP_PORT`).
 
-- **Orders:** search, filter and change status. Cancelling returns the items to stock. Customers are not notified automatically.
-- **Inventory:** add and edit products, prices and stock, or hide a product from customers.
-- **Overview:** orders waiting to ship, today's orders and sales (cancelled orders excluded), and low stock.
+The page is in Arabic. Set `SHOP_NAME` to show your shop's name at the top.
+
+- **الطلبات (orders):** new → preparing → with the courier → delivered, plus returned and cancelled. A bot order can only go to the courier after its item is marked as collected. Cancelling or returning puts the items back in stock, unless the item was reported missing. Customers are not notified automatically.
+- **المخزن (inventory):** stock by model and color. Tap a cell to add arrived pieces or remove damaged ones, or edit prices, places and limits. The name customers see is built from type, model and color.
+- **أماكن البضاعة (shelves):** what is on each shelf (`أ١`, `ب٢`…), and where one order's items are.
+- **النواقص (shortages):** products below their reorder limit, with suggested quantities. The order text opens in WhatsApp; you choose the supplier and send it.
+- **موبايل عامل المخزن (warehouse worker):** a phone screen at `/dashboard#worker` that shows one item to collect at a time. A missing item can be swapped for another color at the same price from the orders page. The worker signs in with the same password as the owner.
 
 The page is only reachable from this machine. Put HTTPS in front of it before opening it to other devices.
 Changing the password signs everyone out.
@@ -83,7 +87,7 @@ is the shop admin page. To load many at once, use the form at `http://127.0.0.1:
 - The customer sees the details and total, and the order is placed only after they reply yes in a *later* message.
 - Placing an order takes the stock and cancelling returns it. Each order holds one product. Delivery fees are not included.
 - The owner gets a Telegram alert for each new or cancelled order and updates orders by sending the bot `/status T1001 shipped`
-  (or `processing`, `delivered`, `cancelled`). Customers see the new status when they ask.
+  (or `processing`, `delivered`, `returned`, `cancelled`). Customers see the new status when they ask.
 
 ## Loading real orders: `/admin` API
 

@@ -60,6 +60,8 @@ async def set_status(args: list[str]) -> str:
         return f'Usage: /status T1001 shipped\nStatuses: {", ".join(OWNER_STATUSES)}'
     order_id, status = normalize_order_id(args[0]), args[1].lower()
     return {'ok': f'Order {order_id} is now {status}.', 'cancelled': f'Order {order_id} is already cancelled.',
+            'returned': f'Order {order_id} was already returned.',
+            'not_shipped': f'Order {order_id} has not shipped yet, so it cannot be returned. Use cancelled instead.',
             'missing': f'Order {order_id} not found.'}[await change_status(order_id, status)]
 
 

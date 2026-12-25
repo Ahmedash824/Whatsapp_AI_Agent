@@ -39,6 +39,7 @@ class Settings(BaseSettings):
     message_retention_days: int = 30
 
     # Shop
+    shop_name: str = ''  # shown at the top of the admin page
     currency: str = 'EGP'
     owner_telegram_id: str | None = None  # gets new-order alerts and may use /status; send /myid to the bot
     seed_demo_products: bool = False

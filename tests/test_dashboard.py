@@ -1,7 +1,7 @@
 import pytest
 
 from app.routes import dashboard
-from app.tools import shop
+from app.tools import orders, shop
 from tests.test_shop import ADMIN, DETAILS, load, place, tool
 
 PASSWORD = 'correct-horse-9'
@@ -25,8 +25,27 @@ def get(client, path, **params):
     return r.json()
 
 
+def post(client, path, **body):
+    return client.post(f'/dashboard/api/{path}', headers=H, json=body)
+
+
 def save(client, **body):
-    return client.post('/dashboard/api/products', headers=H, json=body)
+    return post(client, 'products', **{'family': 'x', 'price': '1', 'stock': 1, **body})
+
+
+def pick(client, state, product_id='CASE'):
+    return post(client, 'orders/pick', order_id='T1001', product_id=product_id, state=state).status_code
+
+
+def start_order(client):
+    load(client)
+    place(client)  # T1001: 2 of the 5 cases
+    login(client)
+    assert set_status(client, 'processing') == 200
+
+
+def product(client, product_id='CASE'):
+    return next(p for p in get(client, 'products') if p['product_id'] == product_id)
 
 
 def set_status(client, status, order_id='T1001'):
@@ -43,7 +62,8 @@ def test_disabled_without_password(client, monkeypatch):
 
 def test_every_api_route_needs_login_and_header(client):
     routes = [('GET', 'overview?day_start=' + DAY), ('GET', 'orders'), ('GET', 'products'),
-              ('POST', 'orders/status'), ('POST', 'products')]
+              ('POST', 'orders/status'), ('POST', 'orders/pick'), ('POST', 'orders/swap'),
+              ('POST', 'products'), ('POST', 'products/stock')]
     assert len(routes) == len(dashboard.api.routes)
     for method, path in routes:
         assert client.request(method, f'/dashboard/api/{path}', headers=H, json={}).status_code == 401
@@ -88,26 +108,78 @@ def test_orders_list_filter_search_and_overview(client):
     login(client)
     ids = lambda **p: {o['order_id'] for o in get(client, 'orders', **p)['orders']}  # noqa: E731
     assert ids() == {'T1001', 'A/1', '152', '153', '154'}
-    assert ids(status='open') == {'T1001', '153'}
+    assert ids(status='processing') == {'153'} and ids(status='to_pick') == set()
     assert ids(q='mona') == ids(q='nile') == ids(q='#t1001') == {'T1001'}
     assert ids(q='+2099') == ids(q='100%') == {'A/1'} and ids(q='%%') == set()
     [order] = get(client, 'orders', q='T1001')['orders']
-    assert order['total'] == '301.00 EGP' and order['address'] == DETAILS['delivery_address']
+    assert (order['total'], order['currency'], order['address']) == (30100, 'EGP', DETAILS['delivery_address'])
+    [item] = order['items']
+    assert (item['quantity'], item['name'], item['pick'], item['product']['stock']) == (2, 'Clear case', None, 3)
+    assert get(client, 'orders', q='A/1')['orders'][0]['items'] == []
     o = get(client, 'overview', day_start=DAY)
-    assert (o['orders_today'], o['to_ship'], o['low_stock'], o['sales_today']) == (1, 2, 1, '301.00 EGP')
-    assert get(client, 'overview', day_start='2999-01-01T00:00:00+02:00')['sales_today'] == '0.00 EGP'
+    assert o['counts'] == {'pending': 1, 'processing': 1, 'shipped': 1, 'delivered': 1, 'on hold': 1}
+    assert o['low_stock'] == 1 and o['with_couriers'] == [] and o['sales_today'] == [{'amount': 30100, 'currency': 'EGP'}]
+    assert get(client, 'overview', day_start='2999-01-01T00:00:00+02:00')['sales_today'] == []
     assert set_status(client, 'shipped', 'A/1') == 200
 
 
-def test_status_change_and_cancel_restocks(client):
+def test_order_is_picked_shipped_and_paid(client):
     load(client)
     place(client)
     login(client)
-    assert set_status(client, 'shipped') == 200 and set_status(client, 'lost') == 422
-    assert set_status(client, 'cancelled') == 200 and set_status(client, 'shipped') == 409
+    assert pick(client, 'picked') == 409  # preparing has not started
+    assert set_status(client, 'shipped') == 409 and set_status(client, 'processing') == 200
+    assert [o['order_id'] for o in get(client, 'orders', status='to_pick')['orders']] == ['T1001']
+    assert set_status(client, 'shipped') == 409 and pick(client, 'picked', 'OTHER') == 409
+    assert pick(client, 'picked') == 200 and get(client, 'orders', status='to_pick')['orders'] == []
+    assert pick(client, None) == 200 and set_status(client, 'shipped') == 409
+    assert pick(client, 'picked') == 200 and set_status(client, 'shipped') == 200
+    assert get(client, 'overview', day_start=DAY)['with_couriers'] == [{'amount': 30100, 'currency': 'EGP'}]
+    assert pick(client, 'missing') == 409
+    assert set_status(client, 'delivered') == 200
+    o = get(client, 'overview', day_start=DAY)
+    assert o['with_couriers'] == [] and o['sales_today'][0]['amount'] == 30100
+
+
+def test_cancel_and_return_restock_once(client):
+    start_order(client)
+    assert set_status(client, 'lost') == 422 and set_status(client, 'returned') == 409
+    pick(client, 'picked')
+    assert set_status(client, 'shipped') == 200 and set_status(client, 'returned') == 200
+    assert set_status(client, 'cancelled') == 409 and set_status(client, 'returned') == 409
     assert set_status(client, 'shipped', 'T9999') == 404
-    assert get(client, 'products')[0]['stock'] == 5
-    assert get(client, 'overview', day_start=DAY)['sales_all'] == '0.00 EGP'
+    assert product(client)['stock'] == 5
+    assert get(client, 'overview', day_start=DAY)['sales_today'] == []
+    tool(client, shop.request_order, 3, **DETAILS)
+    tool(client, shop.confirm_order, 4)
+    assert product(client)['stock'] == 3
+    assert set_status(client, 'cancelled', 'T1002') == 200 and product(client)['stock'] == 5
+    r = tool(client, orders.request_order_cancellation, 5, order_id='T1001')
+    assert 'returned' in r['error']
+
+
+def test_missing_item_is_not_put_back_in_stock(client):
+    start_order(client)
+    assert pick(client, 'missing') == 200 and set_status(client, 'shipped') == 409
+    assert set_status(client, 'cancelled') == 200 and product(client)['stock'] == 3
+
+
+def test_swap_missing_item(client):
+    start_order(client)
+    same = save(client, family='Case', color='pink', price='150.50', stock=4).json()['product_id']
+    dearer = save(client, family='Case', color='blue', price='151', stock=4).json()['product_id']
+    scarce = save(client, family='Case', color='red', price='150.50', stock=1).json()['product_id']
+    swap = lambda new: post(client, 'orders/swap', order_id='T1001', product_id='CASE', new_product_id=new).status_code  # noqa: E731
+    assert swap(same) == 409  # not missing
+    pick(client, 'missing')
+    assert swap(dearer) == swap(scarce) == swap('CASE') == swap('NOPE') == 409
+    assert swap(same) == 200 and swap(same) == 409
+    [o] = get(client, 'orders', q='T1001')['orders']
+    assert o['item'] == '2 x Case, pink' and o['total'] == 30100
+    assert (o['items'][0]['product']['product_id'], o['items'][0]['pick']) == (same, None)
+    assert product(client, same)['stock'] == 2 and product(client)['stock'] == 3
+    assert pick(client, 'picked', same) == 200 and set_status(client, 'shipped') == 200
+    assert set_status(client, 'returned') == 200 and product(client, same)['stock'] == 4
 
 
 def test_pages_of_orders(client):
@@ -121,24 +193,48 @@ def test_pages_of_orders(client):
 
 def test_product_add_edit_and_bot_sees_it(client):
     login(client)
-    pid = save(client, name=' جراب أسود ', price='99.90', stock=2).json()['product_id']
-    assert tool(client, shop.list_products, 1)['products'][0]['name'] == 'جراب أسود'
-    assert save(client, product_id=pid, name='Case', price='120', stock=10, stock_was=2, active=False).status_code == 200
-    [p] = get(client, 'products')
-    assert (p['name'], p['price'], p['stock'], p['active']) == ('Case', '120.00', 10, False)
+    form = dict(family=' جراب  سيليكون ', model='آيفون ١٥', color='وردي', price='99.90', cost='60', location='ا ٢', reorder_level=6)
+    pid = save(client, **form, stock=2).json()['product_id']
+    p = product(client, pid)
+    assert p['name'] == 'جراب سيليكون آيفون ١٥، وردي' == tool(client, shop.list_products, 1)['products'][0]['name']
+    assert (p['family'], p['model'], p['color'], p['location'], p['cost'], p['low']) == (
+        'جراب سيليكون', 'آيفون ١٥', 'وردي', 'أ2', 6000, True)
+    assert save(client, **form, stock=2).status_code == 409  # same name twice
+    assert save(client, product_id=pid, family='Case', price='120', stock=10, stock_was=2, active=False).status_code == 200
+    p = product(client, pid)
+    assert (p['name'], p['price'], p['stock'], p['active'], p['low'], p['cost']) == ('Case', 12000, 10, False, False, None)
     assert tool(client, shop.list_products, 1)['products'] == []
-    assert save(client, product_id='NOPE', name='x', price='1', stock=1).status_code == 404
-    for bad in ({'name': ' '}, {'price': '-1'}, {'price': '1.005'}, {'stock': -1}):
-        assert save(client, **{'name': 'x', 'price': '1', 'stock': 1, **bad}).status_code == 422
+    assert save(client, product_id='NOPE').status_code == 404
+    for bad in ({'family': ' '}, {'price': '-1'}, {'price': '1.005'}, {'stock': -1}, {'location': 'هنا'}, {'location': '<b>1'}):
+        assert save(client, **bad).status_code == 422
+
+
+def test_product_renamed_through_admin_api_shows_new_name(client):
+    load(client)
+    login(client)
+    assert product(client)['family'] == 'Clear case'  # no details yet
+    assert save(client, product_id='CASE', family='Case', color='clear', price='1', stock=5, stock_was=5, location='B3').status_code == 200
+    load(client)
+    p = product(client)
+    assert (p['name'], p['family'], p['color'], p['location']) == ('Clear case', 'Clear case', '', 'B3')
+
+
+def test_stock_arrives_and_gets_damaged(client):
+    load(client)
+    login(client)
+    change = lambda n, pid='CASE': post(client, 'products/stock', product_id=pid, change=n)  # noqa: E731
+    assert change(7).json() == {'stock': 12} and change(-12).json() == {'stock': 0}
+    assert change(-1).status_code == 409 and change(1, 'NOPE').status_code == 404
+    assert product(client)['stock'] == 0
 
 
 def test_editing_keeps_stock_taken_by_a_new_order(client):
     load(client)  # the form opens showing 5
     login(client)
     place(client)  # an order takes 2
-    assert save(client, product_id='CASE', name='Case', price='150.50', stock=15, stock_was=5).status_code == 200
+    assert save(client, product_id='CASE', family='Case', price='150.50', stock=15, stock_was=5).status_code == 200
     assert get(client, 'products')[0]['stock'] == 13
-    assert save(client, product_id='CASE', name='Case', price='150.50', stock=0, stock_was=15).status_code == 409
+    assert save(client, product_id='CASE', family='Case', price='150.50', stock=0, stock_was=15).status_code == 409
     assert get(client, 'products')[0]['stock'] == 13
 
 
@@ -146,3 +242,8 @@ def test_page_has_security_headers(client):
     r = client.get('/dashboard')
     assert r.status_code == 200 and "default-src 'self'" in r.headers['content-security-policy']
     assert '<script>' not in r.text and 'style=' not in r.text
+
+
+def test_page_files_are_served(client):
+    for path in ('app.js', 'icons.js', 'app.css', 'font.woff2'):
+        assert client.get(f'/dashboard/{path}').status_code == 200

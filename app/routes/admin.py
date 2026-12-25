@@ -12,7 +12,7 @@ from sqlalchemy import select
 from app.config import get_settings
 from app.db import BotOrder, Cancellation, InboundMessage, Order, Product, db_session, utcnow
 from app.phone import normalize_phone
-from app.tools.orders import normalize_order_id, restock
+from app.tools.orders import FINAL_STATUSES, normalize_order_id, restock
 from app.worker import get_worker, message_kind
 
 
@@ -72,7 +72,7 @@ async def upsert_orders(orders: list[OrderIn]):
                 (await db.get(Order, c.order_id)).status = 'cancelled'
                 kept.append(c.order_id)
         for order_id, status in final_status.items():
-            if status == 'cancelled':
+            if status in FINAL_STATUSES:
                 await restock(db, order_id)
         await db.commit()
     return {'status': 'ok', 'upserted': len(orders), 'kept_cancelled': sorted(kept)}

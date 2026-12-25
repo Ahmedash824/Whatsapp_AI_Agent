@@ -12,14 +12,15 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.alerts import queue_owner_alert
-from app.db import BotOrder, Cancellation, Order, PendingCancellation, Product, db_session, utcnow
+from app.db import BotOrder, Cancellation, Order, OrderPick, PendingCancellation, Product, db_session, utcnow
 
 CANCEL_CONFIRM_WINDOW = timedelta(minutes=10)
 NOT_FOUND = {'error': 'Order not found for this customer'}
 NOT_LINKED = {'error': "The customer's phone number is not verified yet, so their orders cannot be accessed or placed. Ask them to "
                        'tap the "Share my phone number" button below. A typed phone number is not accepted.'}
-OWNER_STATUSES = ('processing', 'shipped', 'delivered', 'cancelled')
-NOT_CANCELLABLE = ('shipped', 'delivered', 'cancelled')
+OWNER_STATUSES = ('processing', 'shipped', 'delivered', 'returned', 'cancelled')
+FINAL_STATUSES = ('returned', 'cancelled')  # the items are back in stock
+NOT_CANCELLABLE = ('shipped', 'delivered', *FINAL_STATUSES)
 
 
 @dataclass(frozen=True)
@@ -37,27 +38,35 @@ def normalize_order_id(order_id) -> str:
 
 
 async def restock(db: AsyncSession, order_id: str) -> None:
-    """Put a cancelled bot order's items back in stock, once. The caller commits."""
+    """Put a cancelled or returned bot order's items back in stock, once. The caller commits."""
     bot_order_id = BotOrder.id_from(order_id)
     if bot_order_id is None:
         return
     first = await db.execute(update(BotOrder).where(BotOrder.id == bot_order_id, BotOrder.restocked.is_(False))
                              .values(restocked=True))
     if first.rowcount == 1:
-        bot_order = await db.get(BotOrder, bot_order_id)
+        bot_order = await db.get(BotOrder, bot_order_id, populate_existing=True)
+        pick = await db.get(OrderPick, (order_id, bot_order.product_id), populate_existing=True)
+        if pick and pick.state == 'missing':
+            return  # it was not on the shelf, so there is nothing to put back
         await db.execute(update(Product).where(Product.product_id == bot_order.product_id)
                          .values(stock=Product.stock + bot_order.quantity))
 
 
 async def change_status(order_id: str, status: str) -> str:
-    """The owner changes an order's status. Returns 'ok', 'cancelled' (already final) or 'missing'."""
+    """The owner changes an order's status. Returns 'ok', 'missing', or why not:
+    'cancelled'/'returned' (already final), 'not_shipped' (only shipped orders can be returned)."""
+    allowed = Order.status.in_(('shipped', 'delivered')) if status == 'returned' else Order.status.not_in(FINAL_STATUSES)
     async with db_session() as db:
         # One statement, so a customer cancelling at this moment is never overwritten.
-        result = await db.execute(update(Order).where(Order.order_id == order_id, Order.status != 'cancelled')
+        result = await db.execute(update(Order).where(Order.order_id == order_id, allowed)
                                   .values(status=status, updated_at=utcnow()))
         if result.rowcount == 0:
-            return 'missing' if await db.get(Order, order_id) is None else 'cancelled'
-        if status == 'cancelled':
+            order = await db.get(Order, order_id)
+            if order is None:
+                return 'missing'
+            return order.status if order.status in FINAL_STATUSES else 'not_shipped'
+        if status in FINAL_STATUSES:
             await restock(db, order_id)
         await db.commit()
     return 'ok'

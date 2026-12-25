@@ -13,6 +13,9 @@ def utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+DEFAULT_REORDER_LEVEL = 4
+
+
 class Base(DeclarativeBase):
     type_annotation_map = {datetime: DateTime()}
 
@@ -96,6 +99,27 @@ class Product(Base):
     price_minor: Mapped[int] = mapped_column(Integer)  # hundredths of the currency unit
     stock: Mapped[int] = mapped_column(Integer, default=0)
     active: Mapped[bool] = mapped_column(default=True)
+
+
+class ProductDetail(Base):
+    """What only the shop admin page uses. A product without a row here still works everywhere."""
+    __tablename__ = 'product_details'
+    product_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    family: Mapped[str] = mapped_column(String(100))  # "Silicone case"; with model and color it makes the name
+    model: Mapped[str] = mapped_column(String(60), default='')
+    color: Mapped[str] = mapped_column(String(40), default='')
+    location: Mapped[str] = mapped_column(String(8), default='')  # shelf letter(s) + number
+    reorder_level: Mapped[int] = mapped_column(Integer, default=DEFAULT_REORDER_LEVEL)  # low when stock is below this
+    cost_minor: Mapped[int | None] = mapped_column(Integer, default=None)
+
+
+class OrderPick(Base):
+    """An order item collected from its shelf ('picked') or not found there ('missing')."""
+    __tablename__ = 'order_picks'
+    order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    product_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    state: Mapped[str] = mapped_column(String(16))
+    updated_at: Mapped[datetime] = mapped_column(default=utcnow, onupdate=utcnow)
 
 
 class PendingOrder(Base):
