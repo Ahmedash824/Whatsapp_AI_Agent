@@ -88,6 +88,66 @@ class Cancellation(Base):
     acknowledged_at: Mapped[datetime | None] = mapped_column(default=None)
 
 
+class Product(Base):
+    __tablename__ = 'products'
+    product_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(200))
+    description: Mapped[str] = mapped_column(Text, default='')
+    price_minor: Mapped[int] = mapped_column(Integer)  # hundredths of the currency unit
+    stock: Mapped[int] = mapped_column(Integer, default=0)
+    active: Mapped[bool] = mapped_column(default=True)
+
+
+class PendingOrder(Base):
+    """What a customer was asked to confirm; at most one per customer."""
+    __tablename__ = 'pending_orders'
+    customer_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    product_id: Mapped[str] = mapped_column(String(64))
+    quantity: Mapped[int] = mapped_column(Integer)
+    unit_price_minor: Mapped[int] = mapped_column(Integer)
+    recipient_name: Mapped[str] = mapped_column(String(100))
+    delivery_address: Mapped[str] = mapped_column(String(500))
+    requested_turn: Mapped[int] = mapped_column(Integer)
+    requested_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class BotOrder(Base):
+    """Details of an order placed through the bot. Its status lives in the matching Order row."""
+    __tablename__ = 'bot_orders'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    customer_id: Mapped[str] = mapped_column(String(64), index=True)
+    product_id: Mapped[str] = mapped_column(String(64))
+    product_name: Mapped[str] = mapped_column(String(200))
+    quantity: Mapped[int] = mapped_column(Integer)
+    unit_price_minor: Mapped[int] = mapped_column(Integer)
+    currency: Mapped[str] = mapped_column(String(8))
+    recipient_name: Mapped[str] = mapped_column(String(100))
+    delivery_address: Mapped[str] = mapped_column(String(500))
+    restocked: Mapped[bool] = mapped_column(default=False)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+    @property
+    def order_id(self) -> str:
+        """T1001, T1002...: the prefix keeps these apart from the shop system's own numbers."""
+        return f'T{1000 + self.id}'
+
+    @staticmethod
+    def id_from(order_id: str) -> int | None:
+        digits = order_id[1:]
+        ok = order_id.startswith('T') and digits.isascii() and digits.isdigit() and 1000 < int(digits[:10]) < 2**31
+        return int(digits) - 1000 if ok and len(digits) <= 10 else None
+
+
+class OwnerAlert(Base):
+    __tablename__ = 'owner_alerts'
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    text: Mapped[str] = mapped_column(Text)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)
+    next_attempt_at: Mapped[datetime] = mapped_column(default=utcnow)
+    sent_at: Mapped[datetime | None] = mapped_column(default=None)
+    created_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
 _engine: AsyncEngine | None = None
 _sessionmaker: async_sessionmaker[AsyncSession] | None = None
 

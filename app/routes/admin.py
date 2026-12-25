@@ -3,15 +3,16 @@
 Disabled (404) unless ADMIN_API_KEY is set.
 """
 import hmac
+from decimal import Decimal
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.db import Cancellation, InboundMessage, Order, db_session, utcnow
+from app.db import BotOrder, Cancellation, InboundMessage, Order, Product, db_session, utcnow
 from app.phone import normalize_phone
-from app.tools.orders import normalize_order_id
+from app.tools.orders import normalize_order_id, restock
 from app.worker import get_worker, message_kind
 
 
@@ -70,6 +71,9 @@ async def upsert_orders(orders: list[OrderIn]):
             else:
                 (await db.get(Order, c.order_id)).status = 'cancelled'
                 kept.append(c.order_id)
+        for order_id, status in final_status.items():
+            if status == 'cancelled':
+                await restock(db, order_id)
         await db.commit()
     return {'status': 'ok', 'upserted': len(orders), 'kept_cancelled': sorted(kept)}
 
@@ -103,6 +107,49 @@ async def get_order(order_id: str):
     if order is None:
         raise HTTPException(status_code=404, detail='Order not found')
     return {'order_id': order.order_id, 'customer_id': order.customer_id, 'status': order.status, 'item': order.item}
+
+
+class ProductIn(BaseModel):
+    product_id: str = Field(min_length=1, max_length=64, pattern=r'^\S+$', examples=['CASE-IP15-BLACK'])
+    name: str = Field(min_length=1, max_length=200)
+    description: str = Field('', max_length=1000)
+    price: Decimal = Field(ge=0, le=10_000_000, decimal_places=2, examples=['150.00'])
+    stock: int = Field(ge=0, le=1_000_000)
+    active: bool = Field(True, description='false hides the product from customers')
+
+
+@router.post('/products')
+async def upsert_products(products: list[ProductIn]):
+    """Create/update products. Stock is set to the number given."""
+    if len(products) > 1000:
+        raise HTTPException(status_code=413, detail='At most 1000 products per request')
+    async with db_session() as db:
+        for p in products:
+            await db.merge(Product(**p.model_dump(exclude={'price'}), price_minor=int(p.price * 100)))
+        await db.commit()
+    return {'status': 'ok', 'upserted': len(products)}
+
+
+@router.get('/products')
+async def list_products():
+    async with db_session() as db:
+        rows = (await db.scalars(select(Product).order_by(Product.name))).all()
+    return [{'product_id': p.product_id, 'name': p.name, 'description': p.description,
+             'price': f'{Decimal(p.price_minor) / 100:.2f}', 'stock': p.stock, 'active': p.active} for p in rows]
+
+
+@router.get('/bot-orders')
+async def list_bot_orders(limit: int = 50):
+    """Orders placed through the bot, newest first, with delivery details."""
+    async with db_session() as db:
+        rows = (await db.scalars(select(BotOrder).order_by(BotOrder.id.desc()).limit(min(max(limit, 1), 500)))).all()
+        orders = {o.order_id: o.status for o in await db.scalars(
+            select(Order).where(Order.order_id.in_([r.order_id for r in rows])))}
+    return [{'order_id': r.order_id, 'status': orders.get(r.order_id), 'customer_id': r.customer_id,
+             'product_id': r.product_id, 'product_name': r.product_name, 'quantity': r.quantity,
+             'total': f'{Decimal(r.unit_price_minor * r.quantity) / 100:.2f}', 'currency': r.currency,
+             'recipient_name': r.recipient_name, 'delivery_address': r.delivery_address,
+             'created_at': r.created_at.isoformat() + 'Z'} for r in rows]
 
 
 @router.get('/messages')

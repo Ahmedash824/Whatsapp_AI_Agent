@@ -36,6 +36,11 @@ class Settings(BaseSettings):
     rate_limit_per_hour: int = 30  # per customer; 0 disables
     message_retention_days: int = 30
 
+    # Shop
+    currency: str = 'EGP'
+    owner_telegram_id: str | None = None  # gets new-order alerts and may use /status; send /myid to the bot
+    seed_demo_products: bool = False
+
     # Demo data: seed orders 152/153/154 for this customer id (phone number without '+',
     # or a /chat session_id). Leave SEED_DEMO_ORDERS off in production.
     seed_demo_orders: bool = False
@@ -43,10 +48,10 @@ class Settings(BaseSettings):
 
     log_level: str = 'INFO'
 
-    @field_validator('chat_api_key', 'admin_api_key', mode='before')
+    @field_validator('chat_api_key', 'admin_api_key', 'owner_telegram_id', mode='before')
     @classmethod
     def _blank_is_unset(cls, v):
-        return None if v is None or not str(v).strip() else v
+        return None if v is None or not str(v).strip() else str(v).strip()
 
     @field_validator('gemini_api_key', 'telegram_bot_token', mode='before')
     @classmethod

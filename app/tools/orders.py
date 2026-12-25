@@ -5,17 +5,18 @@ choose whose orders it reads or changes, and another customer's order looks like
 Orders get into the table via POST /admin/orders (or the demo seed); Phase 3 can swap in a
 Shopify/WooCommerce/custom backend behind these same functions.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import timedelta
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db import Cancellation, Order, PendingCancellation, utcnow
+from app.alerts import queue_owner_alert
+from app.db import BotOrder, Cancellation, Order, PendingCancellation, Product, utcnow
 
 CANCEL_CONFIRM_WINDOW = timedelta(minutes=10)
 NOT_FOUND = {'error': 'Order not found for this customer'}
-NOT_LINKED = {'error': "The customer's phone number is not verified yet, so their orders cannot be accessed. Ask them to "
+NOT_LINKED = {'error': "The customer's phone number is not verified yet, so their orders cannot be accessed or placed. Ask them to "
                        'tap the "Share my phone number" button below. A typed phone number is not accepted.'}
 NOT_CANCELLABLE = ('shipped', 'delivered', 'cancelled')
 
@@ -25,10 +26,26 @@ class ToolContext:
     customer_id: str | None  # None until the customer has shared their phone number
     turn: int  # index of the current user message in this conversation
     db: AsyncSession
+    # What was really done, in words for the customer. Sent if the model fails afterwards.
+    receipts: list[str] = field(default_factory=list)
 
 
 def normalize_order_id(order_id) -> str:
-    return str(order_id).strip().lstrip('#').strip()
+    value = str(order_id).strip().lstrip('#').strip()
+    return value.upper() if BotOrder.id_from(value.upper()) else value  # "t1001" -> "T1001"
+
+
+async def restock(db: AsyncSession, order_id: str) -> None:
+    """Put a cancelled bot order's items back in stock, once. The caller commits."""
+    bot_order_id = BotOrder.id_from(order_id)
+    if bot_order_id is None:
+        return
+    first = await db.execute(update(BotOrder).where(BotOrder.id == bot_order_id, BotOrder.restocked.is_(False))
+                             .values(restocked=True))
+    if first.rowcount == 1:
+        bot_order = await db.get(BotOrder, bot_order_id)
+        await db.execute(update(Product).where(Product.product_id == bot_order.product_id)
+                         .values(stock=Product.stock + bot_order.quantity))
 
 
 async def _owned(ctx: ToolContext, order_id: str) -> Order | None:
@@ -88,7 +105,10 @@ async def confirm_order_cancellation(ctx: ToolContext, order_id: str) -> dict:
         return {'error': f'Cannot cancel an order that is {order.status}'}
     await ctx.db.merge(Cancellation(order_id=order.order_id, customer_id=ctx.customer_id,
                                     cancelled_at=utcnow(), acknowledged_at=None))
+    await restock(ctx.db, order.order_id)
+    queue_owner_alert(ctx.db, f'❌ Order {order.order_id} was cancelled by the customer (+{ctx.customer_id})\n{order.item}')
     await ctx.db.commit()
+    ctx.receipts.append(f'Order {order.order_id} is cancelled.')
     return {'order_id': order.order_id, 'status': 'cancelled'}
 
 
@@ -101,12 +121,12 @@ async def seed_demo_orders(db: AsyncSession, customer_id: str) -> None:
     await db.commit()
 
 
-def _decl(name: str, description: str, params: dict[str, str] | None = None) -> dict:
+def declare(name: str, description: str, params: dict[str, str] | None = None, integers=frozenset()) -> dict:
     decl = {'name': name, 'description': description}
     if params:
         decl['parameters'] = {
             'type': 'OBJECT',
-            'properties': {p: {'type': 'STRING', 'description': d} for p, d in params.items()},
+            'properties': {p: {'type': 'INTEGER' if p in integers else 'STRING', 'description': d} for p, d in params.items()},
             'required': list(params),
         }
     return decl
@@ -119,14 +139,14 @@ FUNCTIONS = {
     'confirm_order_cancellation': confirm_order_cancellation,
 }
 DECLARATIONS = [
-    _decl('get_order_status', "Look up the status of one of the customer's orders.",
+    declare('get_order_status', "Look up the status of one of the customer's orders.",
           {'order_id': 'The order number, e.g. 152'}),
-    _decl('list_my_orders', "List the current customer's recent orders. Use when they don't know their order number."),
-    _decl('request_order_cancellation',
+    declare('list_my_orders', "List the current customer's recent orders. Use when they don't know their order number."),
+    declare('request_order_cancellation',
           'Step 1 of cancelling: check the order can be cancelled and start a confirmation. '
           'Only use when the customer explicitly asks to cancel.',
           {'order_id': 'The order number'}),
-    _decl('confirm_order_cancellation',
+    declare('confirm_order_cancellation',
           'Step 2 of cancelling: only after the customer has replied yes to the confirmation question.',
           {'order_id': 'The order number'}),
 ]

@@ -1,6 +1,6 @@
 # Telegram Gemini AI Agent
 
-A FastAPI + Gemini function-calling order-support bot for Telegram.
+A FastAPI + Gemini function-calling shop bot for Telegram: customers browse products, order (cash on delivery), and check or cancel orders.
 
 ```
 Telegram ◀──getUpdates (long polling)── poller ─▶ store in inbound_messages ─▶ confirm to Telegram
@@ -58,6 +58,22 @@ docker compose up -d --build
 - Run **one instance only**: Telegram allows one poller per bot, and the worker runs inside the web process.
 - Telegram keeps unread messages for up to 24 hours, so longer downtime loses messages.
 
+## Products and ordering
+
+Set `CURRENCY` and `OWNER_TELEGRAM_ID` in `.env` (send `/myid` to the bot to get your ID), then load your products. The easiest way
+is the form at `http://127.0.0.1:8000/docs` under `POST /admin/products`, with your `ADMIN_API_KEY` as `x-admin-key`:
+
+```json
+[{"product_id": "CASE-IP15-BLACK", "name": "iPhone 15 case, black", "description": "Silicone", "price": "150.00", "stock": 20}]
+```
+
+- Sending the same `product_id` again updates the product. `"active": false` hides it. The bot shows at most 100 products.
+- `SEED_DEMO_PRODUCTS=true` adds three sample cases. To remove them, turn it off and set them to `"active": false`.
+- The customer sees the details and total, and the order is placed only after they reply yes in a *later* message.
+- Placing an order takes the stock and cancelling returns it. Each order holds one product. Delivery fees are not included.
+- The owner gets a Telegram alert for each new or cancelled order and updates orders by sending the bot `/status T1001 shipped`
+  (or `processing`, `delivered`, `cancelled`). Customers see the new status when they ask.
+
 ## Loading real orders: `/admin` API
 
 Enabled when `ADMIN_API_KEY` is set. Send it as the `X-Admin-Key` header. Your shop system or a cron job pushes orders in:
@@ -85,6 +101,8 @@ Until then the order stays `cancelled` in the bot, whatever status you push; suc
 | `GET /admin/orders/{id}` | Inspect one order |
 | `GET /admin/cancellations` | Customer cancellations not yet acknowledged |
 | `POST /admin/cancellations/{id}/ack` | Mark a cancellation as handled |
+| `POST /admin/products`, `GET /admin/products` | Create/update and list products |
+| `GET /admin/bot-orders` | Orders placed through the bot, with delivery details |
 | `GET /admin/messages?status=failed` | Queue inspection (`pending`, `processing`, `answered`, `done`, `failed`) |
 | `POST /admin/messages/{id}/retry` | Re-queue a failed message, e.g. after fixing an expired token |
 
@@ -101,6 +119,7 @@ Until then the order stays `cancelled` in the bot, whatever status you push; suc
   - Messages survive restarts, and each customer's messages are answered in order.
   - A generated reply is stored before sending. Failed sends are retried with backoff (`MAX_SEND_ATTEMPTS`) and then marked `failed`.
 - **When Gemini fails** after retrying 429/5xx errors, the customer gets a short "try again later" reply.
+- **Gemini free tier:** `gemini-3.5-flash-lite` allows 15 requests a minute, and each customer message uses 1 to 4. For more than about five messages a minute, enable billing on the Gemini key.
 - **Non-text messages** (voice notes, images…) get a polite "text only" reply. Service messages are ignored.
 - **Cost control:** `RATE_LIMIT_PER_HOUR` per customer. Conversation memory is the last `HISTORY_MAX_TURNS` exchanges, trimmed by whole turns. Done messages are deleted after `MESSAGE_RETENTION_DAYS`.
 

@@ -14,6 +14,7 @@ from app.poller import TelegramPoller
 from app.routes.admin import router as admin_router
 from app.services.agent_service import AgentError, chat
 from app.tools.orders import seed_demo_orders
+from app.tools.shop import seed_demo_products
 from app.worker import get_worker, reset_worker
 
 logger = logging.getLogger(__name__)
@@ -30,6 +31,11 @@ async def lifespan(_: FastAPI):
         async with db_session() as db:
             await seed_demo_orders(db, settings.demo_customer_id)
         logger.info('Demo orders 152/153/154 seeded for %s', settings.demo_customer_id)
+    if settings.seed_demo_products:
+        async with db_session() as db:
+            await seed_demo_products(db)
+    if not settings.owner_telegram_id:
+        logger.warning('OWNER_TELEGRAM_ID is not set: nobody is alerted about new orders')
     for name, key in (('/chat', settings.chat_api_key), ('/admin', settings.admin_api_key)):
         if key is None:
             logger.info('%s is disabled (no key configured)', name)
