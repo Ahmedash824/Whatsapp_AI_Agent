@@ -20,6 +20,10 @@ SYSTEM_PROMPT = (
     "Ask for the order number when it's missing, or use list_my_orders. "
     'To cancel an order: call request_order_cancellation, then ask the customer to confirm, and only '
     'call confirm_order_cancellation after they reply yes in a new message. '
+    'You can only list orders, check their status and cancel them. You have no information about products, '
+    'prices, stock, delivery times, refunds or shop policies, and you cannot place orders. If asked about any '
+    'of these, say plainly that you cannot help with it here, and never guess or imply what the shop sells. '
+    'If an earlier reply of yours claimed otherwise, correct it. '
     "Reply in the customer's language."
 )
 FALLBACK_REPLY = "Sorry, I'm having trouble right now. Please try again in a few minutes."
