@@ -2,10 +2,8 @@ services:
   app:
     build: .
     env_file: .env
-    environment:
-      DATABASE_URL: sqlite+aiosqlite:////app/data/app.db
     ports:
-      - "127.0.0.1:8000:8000"   # put an HTTPS reverse proxy / Cloudflare Tunnel in front
+      - "127.0.0.1:${APP_PORT:-8000}:8000"   # only for /admin and /chat; put HTTPS in front to expose it
     volumes:
       - app-data:/app/data
     restart: unless-stopped

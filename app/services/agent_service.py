@@ -9,13 +9,13 @@ from app.db import Conversation, db_session, utcnow
 from app.http_client import get_client
 from app.locks import KeyedLocks
 from app.retry import request_with_retry
-from app.tools.orders import DECLARATIONS, FUNCTIONS, ToolContext
+from app.tools.orders import DECLARATIONS, FUNCTIONS, NOT_LINKED, ToolContext
 
 logger = logging.getLogger(__name__)
 
 MAX_TOOL_ROUNDS = 6
 SYSTEM_PROMPT = (
-    'You are a helpful WhatsApp order support assistant. Keep replies short and friendly. '
+    'You are a helpful Telegram order support assistant. Keep replies short and friendly. '
     'Never invent order data: use the tools for anything about orders. '
     "Ask for the order number when it's missing, or use list_my_orders. "
     'To cancel an order: call request_order_cancellation, then ask the customer to confirm, and only '
@@ -63,6 +63,8 @@ async def _run_tool(ctx: ToolContext, call: dict) -> dict:
     fn = FUNCTIONS.get(name)
     if fn is None:
         return {'error': f'Unknown function {name}'}
+    if ctx.customer_id is None:
+        return NOT_LINKED
     allowed = set(inspect.signature(fn).parameters) - {'ctx'}
     args = {k: v for k, v in (call.get('args') or {}).items() if k in allowed}
     try:
@@ -71,13 +73,16 @@ async def _run_tool(ctx: ToolContext, call: dict) -> dict:
         return {'error': str(exc)}
 
 
-async def chat(customer_id: str, message: str) -> str:
-    """Answer one customer message. Raises AgentError if the model can't answer."""
+async def chat(conversation_id: str, message: str, customer_id: str | None) -> str:
+    """Answer one customer message. Raises AgentError if the model can't answer.
+
+    customer_id (the verified phone number) decides whose orders the tools can see.
+    """
     s = get_settings()
-    async with customer_locks.hold(customer_id), db_session() as db:
-        conv = await db.get(Conversation, customer_id)
+    async with customer_locks.hold(conversation_id), db_session() as db:
+        conv = await db.get(Conversation, conversation_id)
         if conv is None:
-            conv = Conversation(customer_id=customer_id, turns=[], turn_count=0)
+            conv = Conversation(customer_id=conversation_id, turns=[], turn_count=0)
         elif utcnow() - conv.updated_at > timedelta(seconds=s.session_ttl_seconds):
             conv.turns = []  # stale conversation: start fresh (turn_count keeps counting)
         ctx = ToolContext(customer_id=customer_id, turn=conv.turn_count + 1, db=db)
@@ -103,6 +108,9 @@ async def chat(customer_id: str, message: str) -> str:
             for call in calls:
                 result = await _run_tool(ctx, call)
                 logger.info('tool %s(%s) -> %s', call.get('name'), call.get('args'), result)
-                responses.append({'functionResponse': {'name': call.get('name', ''), 'response': {'result': result}}})
+                response = {'name': call.get('name', ''), 'response': {'result': result}}
+                if call.get('id'):  # newer models number their calls; the answer must match
+                    response['id'] = call['id']
+                responses.append({'functionResponse': response})
             turn.append({'role': 'user', 'parts': responses})
         raise AgentError('Maximum tool-call rounds reached')

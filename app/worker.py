@@ -1,6 +1,6 @@
-"""In-process background worker: turns queued WhatsApp messages into replies.
+"""In-process background worker: turns queued Telegram messages into replies.
 
-The webhook only stores messages (fast 200 to Meta); this worker answers them. Because the
+app.poller only stores messages; this worker answers them. Because the
 queue lives in the database, messages survive restarts and failed sends are retried with
 backoff. Messages from one customer are handled one at a time, oldest first.
 Runs inside the web process, so deploy a single instance (see README).
@@ -12,35 +12,73 @@ from datetime import timedelta
 from sqlalchemy import delete, func, select, update
 
 from app.config import get_settings
-from app.db import InboundMessage, db_session, utcnow
+from app.db import InboundMessage, PhoneLink, db_session, utcnow
 from app.services.agent_service import FALLBACK_REPLY, chat
-from app.services.meta_service import mark_read_with_typing, send_text
+from app.phone import normalize_phone
+from app.services.telegram_service import REMOVE_KEYBOARD, SHARE_PHONE_KEYBOARD, send_text, send_typing
 
 logger = logging.getLogger(__name__)
 
 UNSUPPORTED_REPLY = 'Sorry, I can only read text messages for now. Please type your question.'
-MEDIA_TYPES = {'audio', 'image', 'video', 'document', 'sticker', 'location', 'contacts', 'unsupported'}
-# 'reaction', 'system', 'button', 'interactive', 'order' etc. get no reply.
+WELCOME_REPLY = 'Hello! I can check or cancel your orders.'
+SHARE_PHONE_HINT = 'To find your orders, please tap the "Share my phone number" button below.'
+LINKED_REPLY = 'Thank you, your phone number is verified. How can I help with your orders?'
+NOT_YOUR_CONTACT_REPLY = 'That is not your own phone number. ' + SHARE_PHONE_HINT
+MEDIA_KINDS = ('voice', 'audio', 'photo', 'video', 'video_note', 'animation', 'document', 'sticker', 'location', 'poll')
 POLL_SECONDS = 2.0
 CLEANUP_EVERY = timedelta(hours=1)
 
 
-async def reply_for(msg: dict) -> str | None:
+def message_kind(msg: dict) -> str:
+    """'text', 'contact', a media kind, or 'other' (service messages, which get no reply)."""
+    return next((k for k in ('text', 'contact', *MEDIA_KINDS) if k in msg), 'other')
+
+
+async def linked_phone(telegram_id: str) -> str | None:
+    async with db_session() as db:
+        link = await db.get(PhoneLink, telegram_id)
+        return link.phone if link else None
+
+
+async def link_phone(telegram_id: str, contact: dict) -> str:
+    """Link a shared contact, but only if it is the sender's own: this is what proves who they are."""
+    phone = normalize_phone(contact.get('phone_number', ''))
+    if str(contact.get('user_id')) != telegram_id or not phone:
+        return NOT_YOUR_CONTACT_REPLY
+    async with db_session() as db:
+        # The number may have belonged to another Telegram account before; the newest owner wins.
+        await db.execute(delete(PhoneLink).where(PhoneLink.phone == phone, PhoneLink.telegram_id != telegram_id))
+        await db.merge(PhoneLink(telegram_id=telegram_id, phone=phone, linked_at=utcnow()))
+        await db.commit()
+    return LINKED_REPLY
+
+
+async def reply_for(telegram_id: str, msg: dict) -> str | None:
     """The reply for one inbound message, or None if it needs no reply."""
-    msg_type = msg.get('type')
-    if msg_type == 'text':
-        text = (msg.get('text') or {}).get('body', '').strip()
+    kind = message_kind(msg)
+    if kind == 'contact':
+        return await link_phone(telegram_id, msg['contact'])
+    if kind == 'text':
+        text = msg['text'].strip()
         if not text:
             return None
+        phone = await linked_phone(telegram_id)
+        if text.split()[0] == '/start':
+            return WELCOME_REPLY if phone else f'{WELCOME_REPLY} {SHARE_PHONE_HINT}'
         try:
-            return await chat(msg['from'], text)
+            return await chat(telegram_id, text, phone)
         except Exception:
             # Gemini down / bad response: tell the customer rather than stay silent.
-            logger.exception('Agent failed for message %s', msg.get('id'))
+            logger.exception('Agent failed for message %s:%s', telegram_id, msg.get('message_id'))
             return FALLBACK_REPLY
-    if msg_type in MEDIA_TYPES:
-        return UNSUPPORTED_REPLY
-    return None
+    return UNSUPPORTED_REPLY if kind in MEDIA_KINDS else None
+
+
+async def keyboard_for(telegram_id: str, msg: dict) -> dict | None:
+    """Offer the share-phone button until a phone is linked, then remove it."""
+    if await linked_phone(telegram_id) is None:
+        return SHARE_PHONE_KEYBOARD
+    return REMOVE_KEYBOARD if message_kind(msg) == 'contact' else None
 
 
 class MessageWorker:
@@ -154,16 +192,16 @@ class MessageWorker:
                 logger.warning('Rate limit hit for %s; message %s not answered', job.customer_id, job.message_id)
                 await self._save(job.message_id, status='done', last_error='rate limited')
                 return
-            if job.payload.get('type') == 'text':
-                await mark_read_with_typing(job.message_id)
-            answer = await reply_for(job.payload)
+            if message_kind(job.payload) == 'text':
+                await send_typing(job.customer_id)
+            answer = await reply_for(job.customer_id, job.payload)
             if answer is None:
                 await self._save(job.message_id, status='done')
                 return
             # Persist before sending: a send retry re-sends this instead of asking the model again.
             await self._save(job.message_id, status='processing', answer=answer)
         try:
-            await send_text(job.customer_id, answer)
+            await send_text(job.customer_id, answer, await keyboard_for(job.customer_id, job.payload))
         except Exception as exc:
             attempts = job.attempts + 1
             logger.exception('Send failed for %s (attempt %d/%d)', job.message_id, attempts, s.max_send_attempts)

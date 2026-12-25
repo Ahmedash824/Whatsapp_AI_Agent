@@ -1,15 +1,22 @@
-# WhatsApp Gemini AI Agent
+# Telegram Gemini AI Agent
 
-A FastAPI + Gemini function-calling order-support bot for the Meta WhatsApp Cloud API.
+A FastAPI + Gemini function-calling order-support bot for Telegram.
 
 ```
-Meta ──POST /webhook──▶ verify signature ─▶ store in inbound_messages ─▶ 200 (≈100 ms)
-                                                     │
-                         background worker ◀─────────┘
-                         ├─ mark read + typing indicator
-                         ├─ Gemini (+ order tools, conversation memory in DB)
-                         └─ send reply (retries with backoff, never re-asks the model)
+Telegram ◀──getUpdates (long polling)── poller ─▶ store in inbound_messages ─▶ confirm to Telegram
+                                                          │
+                              background worker ◀─────────┘
+                              ├─ typing indicator
+                              ├─ Gemini (+ order tools, conversation memory in DB)
+                              └─ send reply (retries with backoff, never re-asks the model)
 ```
+
+The bot fetches its messages itself, so it needs no public URL, HTTPS or webhook.
+
+## Create the bot
+
+1. In Telegram, open **@BotFather**, send `/newbot` and follow the steps.
+2. Put the token it gives you in `.env` as `TELEGRAM_BOT_TOKEN`. Anyone with the token controls the bot, so keep it private.
 
 ## Setup (local)
 
@@ -29,9 +36,10 @@ Data is stored in `./data/app.db` (SQLite) by default.
 > install SQLAlchemy without its compiled extensions:
 > `$env:DISABLE_SQLALCHEMY_CEXT=1; pip install --force-reinstall --no-deps --no-binary sqlalchemy sqlalchemy==2.1.10`
 
-### Try it without WhatsApp
+### Try it without Telegram
 
-Set `CHAT_API_KEY` and `SEED_DEMO_ORDERS=true` (demo orders 152/153/154 belong to `DEMO_CUSTOMER_ID`, default `test1`):
+Set `CHAT_API_KEY` and `SEED_DEMO_ORDERS=true` (demo orders 152/153/154 belong to `DEMO_CUSTOMER_ID`, default `test1`).
+To try the demo orders in Telegram, set `DEMO_CUSTOMER_ID` to your own phone number (digits only, with country code).
 
 ```powershell
 curl -X POST http://127.0.0.1:8000/chat -H "X-API-Key: <CHAT_API_KEY>" -H "Content-Type: application/json" `
@@ -41,20 +49,14 @@ curl -X POST http://127.0.0.1:8000/chat -H "X-API-Key: <CHAT_API_KEY>" -H "Conte
 ## Deploy (Docker)
 
 ```bash
-cp .env.example .env    # real values; SEED_DEMO_ORDERS=false, long random ADMIN_API_KEY, CHAT_API_KEY empty
+cp .env.example .env    # real values; long random ADMIN_API_KEY, CHAT_API_KEY empty
 docker compose up -d --build
 ```
 
-- The container listens on `127.0.0.1:8000`. Put HTTPS in front of it, for example Cloudflare Tunnel (`cloudflared tunnel --url http://localhost:8000`) or Caddy/nginx.
-- The SQLite database lives in the `app-data` volume. To use Postgres, set `DATABASE_URL=postgresql+asyncpg://...` (asyncpg is included in the image).
-- Run **one instance / one process**: the worker runs inside the web process. Scaling out means moving the worker to Redis/arq first.
-- Use a **permanent System User access token** from Meta Business Settings, not the 24-hour temporary token.
-
-## Meta webhook
-
-1. In Meta's WhatsApp configuration, set the callback URL to `https://YOUR_HOST/webhook` and the verify token to `META_VERIFY_TOKEN`.
-2. Subscribe the WhatsApp Business Account to the `messages` field.
-3. Set `META_APP_SECRET`, `META_ACCESS_TOKEN` and `META_PHONE_NUMBER_ID`.
+- The container listens on `127.0.0.1:8000` (change it with `APP_PORT`), used only by `/admin` and `/chat`. If your shop system runs on another machine, put HTTPS in front (Caddy, nginx or a Cloudflare Tunnel).
+- The SQLite database lives in the `app-data` volume. To use Postgres, set `DATABASE_URL=postgresql+asyncpg://...` in `.env` (asyncpg is included in the image).
+- Run **one instance only**: Telegram allows one poller per bot, and the worker runs inside the web process.
+- Telegram keeps unread messages for up to 24 hours, so longer downtime loses messages.
 
 ## Loading real orders: `/admin` API
 
@@ -65,33 +67,45 @@ curl -X POST https://YOUR_HOST/admin/orders -H "X-Admin-Key: $ADMIN_API_KEY" -H 
   -d '[{"order_id":"1001","customer_id":"+20 100 123 4567","status":"shipped","item":"Blue lamp"}]'
 ```
 
-`customer_id` is the customer's WhatsApp number. Spaces, `+`, `-` and brackets are stripped. Up to 1000 orders per call; existing orders are updated.
+`customer_id` is the customer's phone number in international format. Spaces, `+`, `-` and brackets are stripped. Up to 1000 orders per call; existing orders are updated.
+
+### Cancellations
+
+When a customer cancels through the bot, your shop has to find out:
+
+1. Poll `GET /admin/cancellations` for new cancellations.
+2. Cancel the order in your shop, then call `POST /admin/cancellations/{order_id}/ack`. Pushing the order with status `cancelled` also acknowledges it.
+
+Until then the order stays `cancelled` in the bot, whatever status you push; such orders are listed in `kept_cancelled` in the
+`POST /admin/orders` response. After the acknowledgement your updates apply normally, for example if it had already shipped.
 
 | Endpoint | Purpose |
 |---|---|
 | `POST /admin/orders` | Create/update orders |
 | `GET /admin/orders/{id}` | Inspect one order |
+| `GET /admin/cancellations` | Customer cancellations not yet acknowledged |
+| `POST /admin/cancellations/{id}/ack` | Mark a cancellation as handled |
 | `GET /admin/messages?status=failed` | Queue inspection (`pending`, `processing`, `answered`, `done`, `failed`) |
 | `POST /admin/messages/{id}/retry` | Re-queue a failed message, e.g. after fixing an expired token |
 
 ## How it behaves
 
 - **Security:**
-  - Every webhook POST must carry a valid `X-Hub-Signature-256`.
+  - The bot only answers private chats, never groups.
   - The Gemini key is sent as a header and never appears in URLs or logs.
   - `/chat` and `/admin` need their own keys and are disabled without them.
-- **Customer scoping:** tools only see the sender's own orders.
+- **Customer scoping:** customers tap *Share my phone number* once. Only their own Telegram contact is accepted, never a typed number, and tools only see orders for that number.
 - **Cancellation** has two steps: `request_order_cancellation`, then `confirm_order_cancellation`. The server only accepts the confirmation in a *later* customer message.
 - **Reliable delivery:**
-  - The message id is the primary key, so Meta's redeliveries are ignored.
+  - Messages are confirmed to Telegram only after they are stored, and redeliveries are ignored.
   - Messages survive restarts, and each customer's messages are answered in order.
   - A generated reply is stored before sending. Failed sends are retried with backoff (`MAX_SEND_ATTEMPTS`) and then marked `failed`.
 - **When Gemini fails** after retrying 429/5xx errors, the customer gets a short "try again later" reply.
-- **Non-text messages** (voice notes, images…) get a polite "text only" reply. Reactions are ignored.
+- **Non-text messages** (voice notes, images…) get a polite "text only" reply. Service messages are ignored.
 - **Cost control:** `RATE_LIMIT_PER_HOUR` per customer. Conversation memory is the last `HISTORY_MAX_TURNS` exchanges, trimmed by whole turns. Done messages are deleted after `MESSAGE_RETENTION_DAYS`.
 
 ## Next steps
 
 - **Phase 3:** connect the real order source directly (Shopify/WooCommerce/custom API) if pushing to `/admin/orders` isn't enough, and add FAQ / human-handoff tools.
-- **Phase 4:** template messages for replies outside Meta's 24-hour window. Voice-note support.
-- **Phase 5+:** error tracking (Sentry), Alembic migrations before the first schema change, and an admin UI for conversations.
+- **Phase 4:** voice-note support.
+- **Phase 5+:** error tracking (Sentry), Alembic migrations before the first change to an existing table, and an admin UI for conversations.

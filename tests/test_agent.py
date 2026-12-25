@@ -10,7 +10,7 @@ CUSTOMER = '201000000001'
 
 
 def chat(client, customer, message):
-    return call(client, agent_service.chat, customer, message)
+    return call(client, agent_service.chat, customer, message, customer)
 
 
 def order_status(client, order_id):

@@ -27,7 +27,9 @@ class Conversation(Base):
 
 
 class InboundMessage(Base):
-    """Durable queue + dedup ledger for WhatsApp messages.
+    """Durable queue + dedup ledger for Telegram messages.
+
+    message_id is "<chat id>:<message id>"; customer_id is the Telegram chat id.
 
     status: pending -> processing -> answered -> done, or failed after too many send attempts.
     """
@@ -48,7 +50,16 @@ class InboundMessage(Base):
     )
 
 
+class PhoneLink(Base):
+    """The phone number a Telegram user shared; orders are matched by phone number."""
+    __tablename__ = 'phone_links'
+    telegram_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    phone: Mapped[str] = mapped_column(String(64), unique=True)
+    linked_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
 class Order(Base):
+    """customer_id is the customer's phone number, digits only."""
     __tablename__ = 'orders'
     order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     customer_id: Mapped[str] = mapped_column(String(64), index=True)
@@ -63,6 +74,18 @@ class PendingCancellation(Base):
     order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     requested_turn: Mapped[int] = mapped_column(Integer)
     requested_at: Mapped[datetime] = mapped_column(default=utcnow)
+
+
+class Cancellation(Base):
+    """An order a customer cancelled through the bot, until the shop acknowledges it.
+
+    While acknowledged_at is NULL, order updates from the shop cannot undo the cancellation.
+    """
+    __tablename__ = 'cancellations'
+    order_id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    customer_id: Mapped[str] = mapped_column(String(64))
+    cancelled_at: Mapped[datetime] = mapped_column(default=utcnow)
+    acknowledged_at: Mapped[datetime | None] = mapped_column(default=None)
 
 
 _engine: AsyncEngine | None = None

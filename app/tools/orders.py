@@ -1,6 +1,6 @@
 """Order tools exposed to the model, backed by the `orders` table.
 
-Every tool is scoped to the customer who is talking (their WhatsApp number): the model cannot
+Every tool is scoped to the customer who is talking (their verified phone number): the model cannot
 choose whose orders it reads or changes, and another customer's order looks like "not found".
 Orders get into the table via POST /admin/orders (or the demo seed); Phase 3 can swap in a
 Shopify/WooCommerce/custom backend behind these same functions.
@@ -8,19 +8,21 @@ Shopify/WooCommerce/custom backend behind these same functions.
 from dataclasses import dataclass
 from datetime import timedelta
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db import Order, PendingCancellation, utcnow
+from app.db import Cancellation, Order, PendingCancellation, utcnow
 
 CANCEL_CONFIRM_WINDOW = timedelta(minutes=10)
 NOT_FOUND = {'error': 'Order not found for this customer'}
+NOT_LINKED = {'error': "The customer's phone number is not verified yet, so their orders cannot be accessed. Ask them to "
+                       'tap the "Share my phone number" button below. A typed phone number is not accepted.'}
 NOT_CANCELLABLE = ('shipped', 'delivered', 'cancelled')
 
 
 @dataclass(frozen=True)
 class ToolContext:
-    customer_id: str
+    customer_id: str | None  # None until the customer has shared their phone number
     turn: int  # index of the current user message in this conversation
     db: AsyncSession
 
@@ -76,10 +78,16 @@ async def confirm_order_cancellation(ctx: ToolContext, order_id: str) -> dict:
     if utcnow() - pending.requested_at > CANCEL_CONFIRM_WINDOW:
         await ctx.db.commit()
         return {'error': 'Confirmation expired. Call request_order_cancellation again.'}
-    if order.status in NOT_CANCELLABLE:
+    # Check and change in one statement: the shop may be updating this order right now.
+    result = await ctx.db.execute(
+        update(Order).where(Order.order_id == order.order_id, Order.status.not_in(NOT_CANCELLABLE))
+        .values(status='cancelled', updated_at=utcnow()))
+    if result.rowcount == 0:
         await ctx.db.commit()
+        await ctx.db.refresh(order)
         return {'error': f'Cannot cancel an order that is {order.status}'}
-    order.status = 'cancelled'
+    await ctx.db.merge(Cancellation(order_id=order.order_id, customer_id=ctx.customer_id,
+                                    cancelled_at=utcnow(), acknowledged_at=None))
     await ctx.db.commit()
     return {'order_id': order.order_id, 'status': 'cancelled'}
 

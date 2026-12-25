@@ -1,5 +1,3 @@
-import hashlib
-import hmac
 import json
 
 import pytest
@@ -8,17 +6,15 @@ from fastapi.testclient import TestClient
 
 ENV = {
     'GEMINI_API_KEY': 'test-gemini-key',
-    'META_VERIFY_TOKEN': 'verify-me',
-    'META_ACCESS_TOKEN': 'meta-token',
-    'META_PHONE_NUMBER_ID': '999',
-    'META_APP_SECRET': 'app-secret',
+    'TELEGRAM_BOT_TOKEN': '123:test-token',
     'CHAT_API_KEY': 'chat-key',
     'ADMIN_API_KEY': 'admin-key',
     'SEED_DEMO_ORDERS': 'true',
     'DEMO_CUSTOMER_ID': '201000000001',
 }
-GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent'
-META_URL = 'https://graph.facebook.com/v23.0/999/messages'
+GEMINI_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent'
+TELEGRAM_URL = 'https://api.telegram.org/bot123:test-token/'
+PHONE = '201000000001'  # owns the demo orders
 
 
 @pytest.fixture(autouse=True)
@@ -27,12 +23,16 @@ def env(monkeypatch, tmp_path):
     for k, v in ENV.items():
         monkeypatch.setenv(k, v)
     monkeypatch.setenv('DATABASE_URL', f'sqlite+aiosqlite:///{(tmp_path / "test.db").as_posix()}')
-    from app import config, retry, worker
+    from app import config, poller, retry, worker
 
     async def no_sleep(_):
         return None
 
+    async def no_start(self):
+        return None
+
     monkeypatch.setattr(retry.asyncio, 'sleep', no_sleep)
+    monkeypatch.setattr(poller.TelegramPoller, 'start', no_start)  # tests deliver updates themselves
     config.get_settings.cache_clear()
     worker.reset_worker()
     yield
@@ -57,16 +57,20 @@ def drain(client):
 
 
 def sent_texts(mock_api):
-    """Bodies of WhatsApp text messages sent (ignores read receipts)."""
-    bodies = [json.loads(c.request.content) for c in mock_api.meta.calls]
-    return [b['text']['body'] for b in bodies if b.get('type') == 'text']
+    return [b['text'] for b in sent_bodies(mock_api)]
+
+
+def sent_bodies(mock_api):
+    return [json.loads(c.request.content) for c in mock_api.send.calls]
 
 
 @pytest.fixture
 def mock_api():
     with respx.mock(assert_all_called=False) as router:
         router.gemini = router.post(GEMINI_URL)
-        router.meta = router.post(META_URL).respond(200, json={'messages': [{'id': 'wamid.out'}]})
+        router.send = router.post(TELEGRAM_URL + 'sendMessage').respond(200, json={'ok': True})
+        router.typing = router.post(TELEGRAM_URL + 'sendChatAction').respond(200, json={'ok': True})
+        router.updates = router.post(TELEGRAM_URL + 'getUpdates')
         yield router
 
 
@@ -78,17 +82,18 @@ def call_reply(name, **args):
     return {'candidates': [{'content': {'role': 'model', 'parts': [{'functionCall': {'name': name, 'args': args}}]}}]}
 
 
-def webhook_body(*messages):
-    return {'object': 'whatsapp_business_account',
-            'entry': [{'changes': [{'field': 'messages', 'value': {'messages': list(messages)}}]}]}
+def update(mid=1, sender=42, chat_type='private', **content):
+    return {'update_id': 1000 + mid, 'message': {
+        'message_id': mid, 'from': {'id': sender, 'is_bot': False},
+        'chat': {'id': sender, 'type': chat_type}, **content}}
 
 
-def text_msg(body, mid='wamid.1', sender='201000000001'):
-    return {'from': sender, 'id': mid, 'type': 'text', 'text': {'body': body}}
+def contact(mid=1, sender=42, phone='+' + PHONE, owner=None):
+    return update(mid, sender, contact={'phone_number': phone, 'user_id': owner or sender})
 
 
-def post_signed(client, payload, secret='app-secret'):
-    raw = json.dumps(payload).encode()
-    sig = 'sha256=' + hmac.new(secret.encode(), raw, hashlib.sha256).hexdigest()
-    return client.post('/webhook', content=raw,
-                       headers={'x-hub-signature-256': sig, 'content-type': 'application/json'})
+def deliver(client, *updates):
+    """Store updates as the poller would, then let the worker answer them."""
+    from app.poller import store_updates
+    call(client, store_updates, list(updates))
+    drain(client)

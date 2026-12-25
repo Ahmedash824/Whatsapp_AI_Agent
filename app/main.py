@@ -10,8 +10,8 @@ from sqlalchemy import text
 from app.config import get_settings
 from app.db import close_db, db_session, init_db
 from app.http_client import close_client
+from app.poller import TelegramPoller
 from app.routes.admin import router as admin_router
-from app.routes.webhook import router as webhook_router
 from app.services.agent_service import AgentError, chat
 from app.tools.orders import seed_demo_orders
 from app.worker import get_worker, reset_worker
@@ -24,7 +24,7 @@ async def lifespan(_: FastAPI):
     settings = get_settings()  # fails fast with a clear error if required settings are missing
     logging.basicConfig(level=settings.log_level.upper(),
                         format='%(asctime)s %(levelname)s %(name)s: %(message)s')
-    logging.getLogger('httpx').setLevel(logging.WARNING)  # don't log every request URL
+    logging.getLogger('httpx').setLevel(logging.WARNING)  # request URLs contain the bot token
     await init_db(settings.database_url)
     if settings.seed_demo_orders:
         async with db_session() as db:
@@ -35,17 +35,19 @@ async def lifespan(_: FastAPI):
             logger.info('%s is disabled (no key configured)', name)
     worker = get_worker()
     await worker.start()
+    poller = TelegramPoller()
+    await poller.start()
     try:
         yield
     finally:
+        await poller.stop()
         await worker.stop()
         reset_worker()
         await close_client()
         await close_db()
 
 
-app = FastAPI(title='WhatsApp Gemini AI Agent', lifespan=lifespan)
-app.include_router(webhook_router)
+app = FastAPI(title='Telegram Gemini AI Agent', lifespan=lifespan)
 app.include_router(admin_router)
 
 
@@ -73,7 +75,7 @@ async def local_chat(request: ChatRequest, x_api_key: str | None = Header(None))
     if not hmac.compare_digest(x_api_key or '', key.get_secret_value()):
         raise HTTPException(status_code=401, detail='Invalid API key')
     try:
-        answer = await chat(request.session_id, request.message)
+        answer = await chat(request.session_id, request.message, customer_id=request.session_id)
     except AgentError as exc:
         raise HTTPException(status_code=502, detail=str(exc))
     return {'status': 'success', 'response': answer}

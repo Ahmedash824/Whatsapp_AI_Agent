@@ -1,4 +1,5 @@
 """Application settings, loaded from the environment / .env and validated at startup."""
+import re
 from functools import lru_cache
 
 from pydantic import SecretStr, field_validator
@@ -6,20 +7,17 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore')
+    model_config = SettingsConfigDict(env_file='.env', env_file_encoding='utf-8', extra='ignore',
+                                      hide_input_in_errors=True)  # never print secrets
 
     # Gemini
     gemini_api_key: SecretStr
-    gemini_model: str = 'gemini-2.5-flash'
+    gemini_model: str = 'gemini-3.5-flash-lite'
     gemini_timeout_seconds: float = 60
     gemini_max_retries: int = 3
 
-    # Meta WhatsApp Cloud API
-    meta_verify_token: SecretStr
-    meta_access_token: SecretStr
-    meta_phone_number_id: str
-    meta_app_secret: SecretStr
-    meta_graph_api_version: str = 'v23.0'
+    # Telegram bot token from @BotFather
+    telegram_bot_token: SecretStr
 
     # Storage: SQLite file by default; Postgres: postgresql+asyncpg://user:pass@host/db
     database_url: str = 'sqlite+aiosqlite:///./data/app.db'
@@ -38,7 +36,7 @@ class Settings(BaseSettings):
     rate_limit_per_hour: int = 30  # per customer; 0 disables
     message_retention_days: int = 30
 
-    # Demo data: seed orders 152/153/154 for this customer id (WhatsApp number without '+',
+    # Demo data: seed orders 152/153/154 for this customer id (phone number without '+',
     # or a /chat session_id). Leave SEED_DEMO_ORDERS off in production.
     seed_demo_orders: bool = False
     demo_customer_id: str = 'test1'
@@ -50,13 +48,19 @@ class Settings(BaseSettings):
     def _blank_is_unset(cls, v):
         return None if v is None or not str(v).strip() else v
 
-    @field_validator('gemini_api_key', 'meta_verify_token', 'meta_access_token', 'meta_phone_number_id',
-                     'meta_app_secret', mode='before')
+    @field_validator('gemini_api_key', 'telegram_bot_token', mode='before')
     @classmethod
     def _required_not_placeholder(cls, v):
-        if v is None or not str(v).strip() or str(v).strip() in ('replace_me', 'choose_a_private_random_string'):
+        if v is None or not str(v).strip() or str(v).strip() == 'replace_me':
             raise ValueError('must be set to a real value in .env')
         return str(v).strip()
+
+    @field_validator('telegram_bot_token')
+    @classmethod
+    def _token_format(cls, v):
+        if not re.fullmatch(r'\d+:[\w-]+', v.get_secret_value(), re.ASCII):
+            raise ValueError('must look like 123456789:AAE... (copy it from @BotFather)')
+        return v
 
 
 @lru_cache

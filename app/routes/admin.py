@@ -1,18 +1,18 @@
-"""Admin API (X-Admin-Key): load orders from your shop system, inspect the message queue.
+"""Admin API (X-Admin-Key): sync orders with your shop system, inspect the message queue.
 
 Disabled (404) unless ADMIN_API_KEY is set.
 """
 import hmac
-import re
 
 from fastapi import APIRouter, Depends, Header, HTTPException
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import select
 
 from app.config import get_settings
-from app.db import InboundMessage, Order, db_session, utcnow
+from app.db import Cancellation, InboundMessage, Order, db_session, utcnow
+from app.phone import normalize_phone
 from app.tools.orders import normalize_order_id
-from app.worker import get_worker
+from app.worker import get_worker, message_kind
 
 
 def require_admin(x_admin_key: str | None = Header(None)) -> None:
@@ -29,7 +29,7 @@ router = APIRouter(prefix='/admin', dependencies=[Depends(require_admin)])
 class OrderIn(BaseModel):
     order_id: str = Field(min_length=1, max_length=64)
     customer_id: str = Field(min_length=1, max_length=64,
-                             description='WhatsApp number in international format, e.g. 201001234567')
+                             description='Phone number in international format, e.g. 201001234567')
     status: str = Field(min_length=1, max_length=32)
     item: str = Field('', max_length=255)
 
@@ -41,7 +41,7 @@ class OrderIn(BaseModel):
     @field_validator('customer_id')
     @classmethod
     def _customer_id(cls, v):
-        return re.sub(r'[\s\-+()]', '', v)  # WhatsApp sends numbers as bare digits
+        return normalize_phone(v)
 
     @field_validator('status')
     @classmethod
@@ -51,13 +51,49 @@ class OrderIn(BaseModel):
 
 @router.post('/orders')
 async def upsert_orders(orders: list[OrderIn]):
+    """Create/update orders. Orders the customer cancelled stay cancelled until acknowledged."""
     if len(orders) > 1000:
         raise HTTPException(status_code=413, detail='At most 1000 orders per request')
     async with db_session() as db:
         for o in orders:
             await db.merge(Order(**o.model_dump(), updated_at=utcnow()))
+        # Write first, then look for cancellations: the write lock means a customer cancelling at
+        # this moment is either visible here or applied after this commit, never overwritten.
+        await db.flush()
+        final_status = {o.order_id: o.status for o in orders}
+        open_cancellations = (await db.scalars(select(Cancellation).where(
+            Cancellation.order_id.in_(final_status), Cancellation.acknowledged_at.is_(None)))).all()
+        kept = []
+        for c in open_cancellations:
+            if final_status[c.order_id] == 'cancelled':
+                c.acknowledged_at = utcnow()  # the shop already knows
+            else:
+                (await db.get(Order, c.order_id)).status = 'cancelled'
+                kept.append(c.order_id)
         await db.commit()
-    return {'status': 'ok', 'upserted': len(orders)}
+    return {'status': 'ok', 'upserted': len(orders), 'kept_cancelled': sorted(kept)}
+
+
+@router.get('/cancellations')
+async def list_cancellations():
+    """Cancellations made through the bot that the shop has not acknowledged yet, oldest first."""
+    async with db_session() as db:
+        rows = (await db.scalars(select(Cancellation).where(Cancellation.acknowledged_at.is_(None))
+                                 .order_by(Cancellation.cancelled_at).limit(1000))).all()
+    return [{'order_id': c.order_id, 'customer_id': c.customer_id,
+             'cancelled_at': c.cancelled_at.isoformat() + 'Z'} for c in rows]
+
+
+@router.post('/cancellations/{order_id}/ack')
+async def acknowledge_cancellation(order_id: str):
+    """The shop has handled this cancellation; from now on its order updates apply normally."""
+    async with db_session() as db:
+        c = await db.get(Cancellation, normalize_order_id(order_id))
+        if c is None or c.acknowledged_at is not None:
+            raise HTTPException(status_code=404, detail='No open cancellation for that order')
+        c.acknowledged_at = utcnow()
+        await db.commit()
+    return {'status': 'acknowledged'}
 
 
 @router.get('/orders/{order_id}')
@@ -76,14 +112,14 @@ async def list_messages(status: str | None = None, limit: int = 50):
         if status:
             q = q.where(InboundMessage.status == status)
         rows = (await db.scalars(q)).all()
-    return [{'message_id': m.message_id, 'customer_id': m.customer_id, 'type': m.payload.get('type'),
+    return [{'message_id': m.message_id, 'customer_id': m.customer_id, 'type': message_kind(m.payload),
              'status': m.status, 'attempts': m.attempts, 'last_error': m.last_error,
              'created_at': m.created_at.isoformat() + 'Z'} for m in rows]
 
 
 @router.post('/messages/{message_id}/retry')
 async def retry_message(message_id: str):
-    """Re-queue a failed message (e.g. after fixing a Meta token).
+    """Re-queue a failed message (e.g. after fixing the bot token).
 
     A message that already has a stored answer is re-sent, not re-asked.
     """
